@@ -23,8 +23,10 @@ pub(super) fn ensure_daemon_running(host: &SidebarHost) -> Result<PathBuf> {
         return Ok(sock_path);
     }
 
-    // Stale socket from a crashed daemon
-    let _ = std::fs::remove_file(&sock_path);
+    // A stale socket is not removed here: a live daemon can refuse one
+    // connection, and removing its socket left it serving only the clients it
+    // had. The spawned daemon replaces the socket if it gets the daemon lock,
+    // and exits if a live daemon holds it.
     spawn_daemon(host)?;
     if !wait_for_daemon(&sock_path, Duration::from_secs(4)) {
         return Err(anyhow!("Sidebar daemon failed to start"));
