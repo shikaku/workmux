@@ -121,14 +121,67 @@ pub(super) struct SocketServer {
     state: Arc<Mutex<SocketState>>,
 }
 
+/// What the accept loop does after `accept` fails.
+#[derive(Debug, PartialEq, Eq)]
+enum AcceptFailure {
+    /// One connection failed, such as a client that closed before it was
+    /// accepted (ECONNABORTED on macOS, which every liveness probe in
+    /// `ensure_daemon_running` can cause): take the next one.
+    Retry,
+    /// Out of descriptors or memory: wait, then take the next one.
+    Backoff,
+    /// The listener itself is broken: bind a new one.
+    Rebind,
+}
+
+fn accept_failure(error: &std::io::Error) -> AcceptFailure {
+    use std::io::ErrorKind;
+    if matches!(
+        error.kind(),
+        ErrorKind::Interrupted
+            | ErrorKind::WouldBlock
+            | ErrorKind::ConnectionAborted
+            | ErrorKind::ConnectionReset
+    ) {
+        return AcceptFailure::Retry;
+    }
+    match error.raw_os_error() {
+        Some(libc::EPROTO) => AcceptFailure::Retry,
+        Some(libc::EMFILE | libc::ENFILE | libc::ENOBUFS | libc::ENOMEM) => AcceptFailure::Backoff,
+        _ => AcceptFailure::Rebind,
+    }
+}
+
+fn listen(path: &Path) -> std::io::Result<UnixListener> {
+    let listener = UnixListener::bind(path)?;
+    // Restrict socket to owner only (prevent other local users from reading snapshots)
+    std::fs::set_permissions(path, std::fs::Permissions::from_mode(0o600))?;
+    Ok(listener)
+}
+
+/// Bind `path` again, retrying every second until it works.
+fn rebind(path: &Path) -> UnixListener {
+    loop {
+        let _ = std::fs::remove_file(path);
+        match listen(path) {
+            Ok(listener) => return listener,
+            Err(error) => {
+                tracing::error!(%error, "sidebar socket rebind failed");
+                thread::sleep(Duration::from_secs(1));
+            }
+        }
+    }
+}
+
 impl SocketServer {
+    /// Only the daemon holding the daemon lock calls this: a broken listener
+    /// is replaced by unlinking and binding the path again.
     pub(super) fn bind(
         path: &Path,
         on_connect: impl Fn() + Send + 'static,
     ) -> std::io::Result<Self> {
-        let listener = UnixListener::bind(path)?;
-        // Restrict socket to owner only (prevent other local users from reading snapshots)
-        std::fs::set_permissions(path, std::fs::Permissions::from_mode(0o600))?;
+        let mut listener = listen(path)?;
+        let path = path.to_path_buf();
         let state = Arc::new(Mutex::new(SocketState {
             clients: Vec::new(),
             cached: BroadcastCache {
@@ -141,12 +194,26 @@ impl SocketServer {
 
         thread::spawn(move || {
             loop {
+                // The thread never ends: a daemon whose accept loop had
+                // stopped kept serving its clients but took no new ones, and
+                // held the daemon lock, so no other daemon could take over.
                 let mut stream = match listener.accept() {
                     Ok((stream, _)) => stream,
-                    Err(error) if error.kind() == std::io::ErrorKind::Interrupted => continue,
                     Err(error) => {
-                        tracing::error!(%error, "sidebar socket accept failed");
-                        break;
+                        match accept_failure(&error) {
+                            AcceptFailure::Retry => {
+                                tracing::debug!(%error, "sidebar socket accept failed");
+                            }
+                            AcceptFailure::Backoff => {
+                                tracing::warn!(%error, "sidebar socket accept failed");
+                                thread::sleep(Duration::from_millis(100));
+                            }
+                            AcceptFailure::Rebind => {
+                                tracing::error!(%error, "sidebar socket accept failed, rebinding");
+                                listener = rebind(&path);
+                            }
+                        }
+                        continue;
                     }
                 };
                 on_connect();
@@ -612,6 +679,32 @@ mod tests {
             .unwrap()
             .is_rebasing = true;
         assert!(!snapshots_equal(&first, &second));
+    }
+
+    #[test]
+    fn accept_failure_retries_one_connection_and_rebinds_a_broken_listener() {
+        use std::io::{Error, ErrorKind};
+
+        for kind in [
+            ErrorKind::Interrupted,
+            ErrorKind::WouldBlock,
+            ErrorKind::ConnectionAborted,
+            ErrorKind::ConnectionReset,
+        ] {
+            assert_eq!(accept_failure(&Error::from(kind)), AcceptFailure::Retry);
+        }
+        assert_eq!(
+            accept_failure(&Error::from_raw_os_error(libc::ECONNABORTED)),
+            AcceptFailure::Retry
+        );
+        assert_eq!(
+            accept_failure(&Error::from_raw_os_error(libc::EMFILE)),
+            AcceptFailure::Backoff
+        );
+        assert_eq!(
+            accept_failure(&Error::from_raw_os_error(libc::EBADF)),
+            AcceptFailure::Rebind
+        );
     }
 
     #[test]
