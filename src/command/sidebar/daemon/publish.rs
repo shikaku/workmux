@@ -64,6 +64,7 @@ fn snapshots_equal(left: &SidebarSnapshot, right: &SidebarSnapshot) -> bool {
         expanded_groups: _,
         stale_pane_ids: _,
         collapse_stale: _,
+        stale_groups_in_place: _,
         stale_threshold_secs: _,
         agents: _,
         stacks: _,
@@ -86,6 +87,7 @@ fn snapshots_equal(left: &SidebarSnapshot, right: &SidebarSnapshot) -> bool {
         && left.expanded_groups == right.expanded_groups
         && left.stale_pane_ids == right.stale_pane_ids
         && left.collapse_stale == right.collapse_stale
+        && left.stale_groups_in_place == right.stale_groups_in_place
         && left.stale_threshold_secs == right.stale_threshold_secs
         && left.agents == right.agents
         && left.stacks == right.stacks
@@ -314,6 +316,7 @@ pub(super) struct TickInput {
     pub(super) sort: crate::config::SidebarSort,
     pub(super) group_by: Option<crate::config::SidebarGroupBy>,
     pub(super) collapse_stale: bool,
+    pub(super) stale_groups_in_place: bool,
     pub(super) stale_threshold_secs: u64,
     pub(super) expanded_groups: Vec<String>,
     pub(super) git_statuses: HashMap<PathBuf, GitStatus>,
@@ -366,6 +369,7 @@ pub(super) fn compute_tick(
         sort,
         group_by,
         collapse_stale,
+        stale_groups_in_place,
         stale_threshold_secs,
         expanded_groups,
         git_statuses,
@@ -417,6 +421,7 @@ pub(super) fn compute_tick(
         sort,
         group_by,
         collapse_stale,
+        stale_groups_in_place,
         stale_threshold_secs: Some(stale_threshold_secs),
         expanded_groups,
         status_icons: status_icons.clone(),
@@ -498,6 +503,7 @@ mod tests {
             expanded_groups: Vec::new(),
             stale_pane_ids: std::collections::HashSet::new(),
             collapse_stale: false,
+            stale_groups_in_place: false,
             stale_threshold_secs: STALE_THRESHOLD_SECS,
             active_windows: HashSet::new(),
             active_pane_ids: HashSet::new(),
@@ -874,6 +880,7 @@ mod tests {
                     sort: crate::config::SidebarSort::default(),
                     group_by: None,
                     collapse_stale: false,
+                    stale_groups_in_place: false,
                     stale_threshold_secs: crate::command::sidebar::snapshot::STALE_THRESHOLD_SECS,
                     expanded_groups: Vec::new(),
                     now,
