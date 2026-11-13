@@ -38,6 +38,7 @@ mod placed;
 mod preferences;
 mod rex_panes;
 mod runtime;
+mod session_order;
 mod session_state;
 mod snapshot;
 mod stacks;

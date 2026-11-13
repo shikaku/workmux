@@ -325,6 +325,7 @@ pub fn run() -> Result<()> {
                 collapse_stale,
                 stale_threshold_secs,
                 git_status_enabled,
+                session_order_file,
             ) = {
                 let cfg = config.lock().unwrap();
                 (
@@ -335,7 +336,16 @@ pub fn run() -> Result<()> {
                     cfg.sidebar.collapse_stale(),
                     cfg.stale_after_secs(),
                     cfg.sidebar.git_status(),
+                    cfg.sidebar.session_order_file(),
                 )
+            };
+            // Fork: read on every publish, so a pin shows on the next refresh
+            // (the tool that writes the file signals the daemon).
+            let session_order = match (group_by, session_order_file) {
+                (Some(crate::config::SidebarGroupBy::Session), Some(path)) => {
+                    super::session_order::SessionOrder::load(&path)
+                }
+                _ => Default::default(),
             };
             // Folding is part of the grouped presentation: a flat list shows
             // every agent it carries.
@@ -364,6 +374,7 @@ pub fn run() -> Result<()> {
                     pr_statuses: snapshot_status_cache(git_status_enabled, &pr_cache),
                     check_statuses: snapshot_status_cache(git_status_enabled, &check_cache),
                     sleeping_pane_ids: tmux_state.prefs.sleeping_panes.clone(),
+                    session_order,
                     stacks: super::stacks::Stacks::seat(agents, &mut stack_index),
                 },
                 &mut inactivity_tracker,

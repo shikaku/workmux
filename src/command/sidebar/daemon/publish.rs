@@ -320,6 +320,7 @@ pub(super) struct TickInput {
     pub(super) pr_statuses: HashMap<PathBuf, PrPathEntry>,
     pub(super) check_statuses: HashMap<PathBuf, CheckPathEntry>,
     pub(super) sleeping_pane_ids: HashSet<String>,
+    pub(super) session_order: super::super::session_order::SessionOrder,
     /// The agents that work in a stack.
     pub(super) stacks: super::super::stacks::Stacks,
 }
@@ -371,6 +372,7 @@ pub(super) fn compute_tick(
         pr_statuses,
         check_statuses,
         sleeping_pane_ids,
+        session_order,
         stacks,
     } = input;
 
@@ -423,6 +425,7 @@ pub(super) fn compute_tick(
         check_statuses,
         sleeping_pane_ids,
         interrupted_pane_ids: interrupted.clone(),
+        session_order,
         stacks,
     });
 
@@ -882,6 +885,7 @@ mod tests {
                     pr_statuses: HashMap::new(),
                     check_statuses: HashMap::new(),
                     sleeping_pane_ids: HashSet::new(),
+                    session_order: Default::default(),
                     stacks: Default::default(),
                 },
                 tracker,
