@@ -323,7 +323,7 @@ pub(super) struct TickInput {
     pub(super) pr_statuses: HashMap<PathBuf, PrPathEntry>,
     pub(super) check_statuses: HashMap<PathBuf, CheckPathEntry>,
     pub(super) sleeping_pane_ids: HashSet<String>,
-    pub(super) session_order: super::super::session_order::SessionOrder,
+    pub(super) session_order: Option<super::super::session_order::SessionOrder>,
     /// The agents that work in a stack.
     pub(super) stacks: super::super::stacks::Stacks,
 }
@@ -892,7 +892,7 @@ mod tests {
                     pr_statuses: HashMap::new(),
                     check_statuses: HashMap::new(),
                     sleeping_pane_ids: HashSet::new(),
-                    session_order: Default::default(),
+                    session_order: None,
                     stacks: Default::default(),
                 },
                 tracker,
