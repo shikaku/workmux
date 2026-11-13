@@ -345,9 +345,9 @@ pub fn run() -> Result<()> {
             // (the tool that writes the file signals the daemon).
             let session_order = match (group_by, session_order_file) {
                 (Some(crate::config::SidebarGroupBy::Session), Some(path)) => {
-                    super::session_order::SessionOrder::load(&path)
+                    Some(super::session_order::SessionOrder::load(&path))
                 }
-                _ => Default::default(),
+                _ => None,
             };
             // Folding is part of the grouped presentation: a flat list shows
             // every agent it carries.
