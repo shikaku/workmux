@@ -333,6 +333,9 @@ pub struct SidebarApp {
     pub enter_action: SidebarEnterAction,
     /// Area where the list was last rendered (for mouse hit testing)
     pub list_area: Rect,
+    /// Band of the group header pinned above the list in the last frame;
+    /// empty when none is pinned.
+    pub pinned_header_area: Rect,
     /// Window prefix from config
     window_prefix: String,
     /// Stable identity of the sidebar's host pane, detected once at startup.
@@ -428,6 +431,7 @@ impl SidebarApp {
             layout_mode: SidebarLayoutMode::Compact,
             enter_action: SidebarEnterAction::Focus,
             list_area: Rect::default(),
+            pinned_header_area: Rect::default(),
             window_prefix: "wm-".to_string(),
             host_identity: None,
             host_agent_idx: None,
@@ -526,6 +530,7 @@ impl SidebarApp {
             layout_mode: SidebarLayoutMode::default(),
             enter_action: config.sidebar.enter_action(),
             list_area: Rect::default(),
+            pinned_header_area: Rect::default(),
             window_prefix,
             host_identity,
             host_agent_idx: None,
@@ -1314,9 +1319,44 @@ impl SidebarApp {
         self.step_selection(1, false);
     }
 
+    /// Agent under the cursor. The label of a group header, in the list or
+    /// pinned above it, stands for the tile right below it: a click aimed at
+    /// the top edge of a worktree's tile often lands on its session's header.
+    /// The divider a tile header draws above its label stands for no agent.
     pub fn hit_test(&self, column: u16, row: u16) -> Option<usize> {
-        self.hit_test_row(column, row)
-            .and_then(|row| self.agent_of_row(row))
+        let pinned = self.pinned_header_area;
+        let on_pin = row >= pinned.y && row < pinned.y + pinned.height;
+        let hit = if on_pin {
+            self.list_state.offset()
+        } else {
+            self.hit_test_row(column, row)?
+        };
+        match self.rows.get(hit) {
+            Some(SidebarRow::Header { .. } | SidebarRow::Stack { .. })
+                if on_pin || self.on_header_label(hit, row) =>
+            {
+                // A stack's header can stand between a group's and its agent.
+                (hit + 1..=hit + 2).find_map(|below| self.agent_of_row(below))
+            }
+            _ => self.agent_of_row(hit),
+        }
+    }
+
+    /// Whether screen row `y`, which is over the header at `row`, is the
+    /// header's label. A tile header that follows a group opens with the
+    /// divider that closes it, and the label is its last line: a click on the
+    /// divider is as likely aimed at the bottom edge of the tile above.
+    fn on_header_label(&self, row: usize, y: u16) -> bool {
+        if self.position == SidebarPosition::Top
+            || !matches!(self.layout_mode, SidebarLayoutMode::Tiles)
+        {
+            return true;
+        }
+        let above: usize = (self.list_state.offset()..row)
+            .map(|above| self.tile_item_height(above))
+            .sum();
+        let label = usize::from(self.list_area.y) + above + self.tile_item_height(row) - 1;
+        usize::from(y) == label
     }
 
     /// Group whose toggle sits under the cursor, if any.
