@@ -20,7 +20,15 @@ from .conftest import (
     run_workmux_command,
     setup_git_repo,
     wait_for_file,
+    wait_for_window_ready,
+    write_global_workmux_config,
 )
+from .support.agent_state import (
+    list_agent_state_files,
+    mark_agent_state,
+    stabilize_tmux_pane,
+)
+from .support.codex import CODEX_SIMULATOR
 
 pytestmark = pytest.mark.tmux_only
 
@@ -981,3 +989,197 @@ class TestStackMerge:
         )
         assert (stack.shop / "from-shop").exists()
         assert (stack.portal / "from-portal").exists()
+
+
+AGENT_WINDOWS = ("wm-feat-x", "wm-feat-x-portal")
+
+
+@pytest.fixture
+def agents(stack: Stack, workmux_exe_path: Path) -> Stack:
+    """A stack whose windows have tracked agents."""
+    panes = [{"focus": True}]
+    # Codex takes prompts as a bracketed paste, which the simulator expects;
+    # the global config covers a send from outside the projects.
+    write_global_workmux_config(stack.env, agent="codex")
+    stack.configure(
+        stack.cms, panes=panes, agent="codex", stack={"portal": "../../../portal"}
+    )
+    stack.configure(stack.portal, panes=panes, agent="codex")
+    stack.run("add feat/x -b")
+    for count, window in enumerate(AGENT_WINDOWS, start=1):
+        wait_for_window_ready(stack.env, window)
+        mark_agent_state(stack.env, workmux_exe_path, window, "done")
+        assert poll_until(
+            lambda count=count: len(list_agent_state_files(stack.env)) == count
+        )
+    return stack
+
+
+class TestStackInfo:
+    def test_info_shows_the_members(self, stack: Stack):
+        stack.run("add feat/x -b")
+        cms = stack.worktree(stack.shop, "feat-x") / "packages" / "cms"
+
+        result = stack.run("stack info", cwd=cms)
+        lines = result.stdout.splitlines()
+        assert lines[0] == "feat/x (cms)"
+        assert lines[1].split() == ["MEMBER", "REPO", "BRANCH", "PATH"]
+        assert lines[2].split()[:4] == ["main", "*", "shop", "feat/x"]
+        assert lines[3].split()[:3] == ["portal", "portal", "feat/x"]
+
+        portal = json.loads(
+            stack.run(
+                "stack info --json", cwd=stack.worktree(stack.portal, "feat-x")
+            ).stdout
+        )
+        assert [m["is_current"] for m in portal["members"]] == [False, True]
+        assert portal["members"][0]["dir"] == str(cms)
+
+    @pytest.mark.parametrize("name", ["feat-x", "feat/x", "cms:feat/x"])
+    def test_info_by_name_from_any_directory(self, stack: Stack, name: str):
+        stack.run("add feat/x -b")
+
+        result = stack.run(f"stack info {name}", cwd=stack.env.tmp_path)
+
+        assert "feat/x (cms)" in result.stdout
+
+    def test_info_outside_a_stack(self, stack: Stack):
+        stack.run("add alone -b --only")
+
+        result = stack.run(
+            "stack info", cwd=stack.worktree(stack.shop, "alone"), expect_fail=True
+        )
+        assert "not part of a stack" in result.stderr
+        result = stack.run("stack info nope", expect_fail=True)
+        assert "No stack 'nope'" in result.stderr
+
+    def test_ambiguous_feature_needs_the_project(self, stack: Stack):
+        ui = stack.shop / "packages" / "ui"
+        stack.configure(
+            ui, stack={"portal": {"path": "../../../portal", "suffix": "-ui"}}
+        )
+        stack.run("add feat/x -b")
+        # The same feature of another project.
+        path = next(
+            (Path(stack.env.env["XDG_STATE_HOME"]) / "workmux" / "stacks").iterdir()
+        )
+        record = json.loads(path.read_text())
+        stack.run("add other -b", cwd=ui)
+        for other in path.parent.iterdir():
+            data = json.loads(other.read_text())
+            if data["id"] != record["id"]:
+                data["feature"] = "feat/x"
+                other.write_text(json.dumps(data))
+
+        cwd = stack.env.tmp_path
+        result = stack.run("stack info feat/x", cwd=cwd, expect_fail=True)
+        assert "cms:feat/x" in result.stderr
+        assert "ui:feat/x" in result.stderr
+        assert "(ui)" in stack.run("stack info ui:feat/x", cwd=cwd).stdout
+
+    def test_ls_shows_live_stacks_of_all_projects(self, stack: Stack):
+        assert "No stacks found" in stack.run("stack ls").stdout
+        stack.run("add one -b")
+        stack.run("add two -b")
+        stack.run("rm one")
+
+        result = stack.run("stack ls", cwd=stack.env.tmp_path)
+
+        assert "main, portal" in result.stdout
+        assert "one" not in result.stdout.split()
+        stacks = json.loads(
+            stack.run("stack ls --json", cwd=stack.env.tmp_path).stdout
+        )
+        assert [s["feature"] for s in stacks] == ["two"]
+
+    def test_list_shows_the_place_in_the_stack(self, stack: Stack):
+        assert "STACK" not in stack.run("list").stdout
+        stack.run("add feat/x -b")
+        stack.run("add alone -b --only")
+
+        assert "feat/x:portal" in stack.run("list", cwd=stack.portal).stdout
+        out = stack.run("list").stdout
+        assert "STACK" in out
+        assert "feat/x:main" in out
+
+        entries = json.loads(stack.run("list --json").stdout)
+        places = {e["handle"]: e.get("stack") for e in entries}
+        assert places["alone"] is None
+        assert places["feat-x"]["project"] == "cms"
+        assert places["feat-x"]["member"] == "main"
+
+
+class TestStackAgents:
+    @pytest.mark.parametrize(
+        "command, cwd",
+        [
+            ("stack send portal", "cms"),
+            ("stack send portal --stack cms:feat/x", "tmp"),
+            ("send feat-x", "portal"),
+        ],
+    )
+    def test_send_pastes_into_the_agent(
+        self, agents: Stack, command: str, cwd: str, tmp_path: Path
+    ):
+        ready, submitted, raw = (tmp_path / n for n in ("ready", "submitted", "raw"))
+        simulator = tmp_path / "simulator.py"
+        # Submits only what arrives as a bracketed paste.
+        simulator.write_text(CODEX_SIMULATOR)
+        agents.env.send_keys(
+            "wm-feat-x-portal",
+            f"exec python3 {simulator} {agents.exe} {ready} {submitted} {raw}",
+        )
+        assert poll_until(ready.exists)
+        directory = {
+            "cms": agents.worktree(agents.shop, "feat-x") / "packages" / "cms",
+            "portal": agents.portal,
+            "tmp": agents.env.tmp_path,
+        }[cwd]
+
+        agents.run(f"{command} 'iodine day'", cwd=directory)
+
+        assert poll_until(submitted.exists)
+        assert submitted.read_text() == "iodine day"
+
+    def test_send_to_itself_is_refused(self, agents: Stack):
+        result = agents.run(
+            "stack send main hi",
+            cwd=agents.worktree(agents.shop, "feat-x"),
+            expect_fail=True,
+        )
+        assert "nothing sent" in result.stderr
+
+    def test_unknown_member_and_missing_agent(self, stack: Stack):
+        stack.run("add feat/x -b")
+        cwd = stack.worktree(stack.shop, "feat-x")
+
+        result = stack.run("stack send nobody hi", cwd=cwd, expect_fail=True)
+        assert "no member 'nobody' (members: main, portal)" in result.stderr
+        result = stack.run("stack send portal hi", cwd=cwd, expect_fail=True)
+        assert result.exit_code == 5
+        assert "No agent running in worktree 'portal'" in result.stderr
+
+    def test_capture_reads_the_member(self, agents: Stack):
+        assert isinstance(agents.env, TmuxEnvironment)
+        agents.env.send_keys("wm-feat-x-portal", "echo from-$((40 + 2))-portal")
+        stabilize_tmux_pane(agents.env, "wm-feat-x-portal")
+
+        result = agents.run("stack capture portal --stack feat/x -n 20")
+
+        assert "from-42-portal" in result.stdout
+
+    def test_wait_reports_members_by_name(self, agents: Stack):
+        assert isinstance(agents.env, TmuxEnvironment)
+        for window in AGENT_WINDOWS:
+            stabilize_tmux_pane(agents.env, window)
+        result = agents.run(
+            "stack wait main portal portal --timeout 20", cwd=agents.worktree(agents.shop, "feat-x")
+        )
+        assert "main: done" in result.stderr
+        assert "portal: done" in result.stderr
+
+        result = agents.run(
+            "stack wait portal --status working --timeout 1 --stack feat/x",
+            expect_fail=True,
+        )
+        assert "Timeout waiting for: portal" in result.stderr

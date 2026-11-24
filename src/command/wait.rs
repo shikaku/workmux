@@ -55,7 +55,6 @@ pub fn run(
 ) -> Result<()> {
     let target = parse_status(target_status)?;
     let mux = create_backend(detect_backend());
-    let start = Instant::now();
 
     // Remote workspaces are watched through their node; the rest resolve
     // to paths upfront (local git first, then global agents).
@@ -67,6 +66,26 @@ pub fn run(
             None => worktree_paths.push((name.clone(), resolve_worktree_path(name, mux.as_ref())?)),
         }
     }
+    run_targets(remote_targets, worktree_paths, target, timeout_secs, any)
+}
+
+/// Wait for the agents of remote workspaces and of worktrees, each under the
+/// name it is reported by.
+pub fn run_targets(
+    remote_targets: Vec<(String, WorkspaceRecord)>,
+    worktree_paths: Vec<(String, std::path::PathBuf)>,
+    target: AgentStatus,
+    timeout_secs: Option<u64>,
+    any: bool,
+) -> Result<()> {
+    let target_status = target.name();
+    let mux = create_backend(detect_backend());
+    let start = Instant::now();
+    let names: Vec<&String> = remote_targets
+        .iter()
+        .map(|(name, _)| name)
+        .chain(worktree_paths.iter().map(|(name, _)| name))
+        .collect();
     let config = if remote_targets.is_empty() {
         Config::default()
     } else {
@@ -95,7 +114,7 @@ pub fn run(
         if let Some(timeout) = timeout_secs
             && start.elapsed() > Duration::from_secs(timeout)
         {
-            let remaining: Vec<_> = worktree_names
+            let remaining: Vec<_> = names
                 .iter()
                 .filter(|n| !reached.contains(n.as_str()))
                 .collect();
@@ -143,7 +162,7 @@ pub fn run(
                 RemoteProgress::Gone => {}
             }
         }
-        if reached.len() == worktree_names.len() {
+        if reached.len() == names.len() {
             return Ok(());
         }
         if worktree_paths.is_empty() {
@@ -227,7 +246,7 @@ pub fn run(
         }
 
         // Check if all have reached target
-        if reached.len() == worktree_names.len() {
+        if reached.len() == names.len() {
             return Ok(());
         }
 

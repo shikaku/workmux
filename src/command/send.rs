@@ -38,10 +38,52 @@ pub enum Content<'a> {
     Skill { name: &'a str, args: &'a str },
 }
 
+impl WaitFor {
+    /// What the flags `--wait`, `--until` and `--timeout` ask for.
+    pub fn from_flags(wait: bool, until: &[String], timeout: Option<u64>) -> Result<Option<Self>> {
+        if !wait {
+            return Ok(None);
+        }
+        Ok(Some(Self {
+            until: if until.is_empty() {
+                vec![AgentStatus::Done, AgentStatus::Waiting]
+            } else {
+                until
+                    .iter()
+                    .map(|status| super::wait::parse_status(status))
+                    .collect::<Result<_>>()?
+            },
+            timeout: timeout.map(Duration::from_secs),
+        }))
+    }
+}
+
 pub fn run(name: &str, content: Content<'_>, wait: Option<WaitFor>) -> Result<()> {
-    let cfg = config::Config::load(None).unwrap_or_default();
     let mux = create_backend(detect_backend());
     let target = workflow::resolve_agent_target(name, mux.as_ref())?;
+    run_target(name, target, mux.as_ref(), content, wait)
+}
+
+/// Send to a local agent, which `name` stands for.
+pub fn run_local(
+    name: &str,
+    agent: AgentPane,
+    content: Content<'_>,
+    wait: Option<WaitFor>,
+) -> Result<()> {
+    let mux = create_backend(detect_backend());
+    let target = AgentTarget::Local(agent);
+    run_target(name, target, mux.as_ref(), content, wait)
+}
+
+fn run_target(
+    name: &str,
+    target: AgentTarget,
+    mux: &dyn Multiplexer,
+    content: Content<'_>,
+    wait: Option<WaitFor>,
+) -> Result<()> {
+    let cfg = config::Config::load(None).unwrap_or_default();
     let content = match content {
         Content::Text { text, file } => read_content(text, file)?,
         Content::Skill { name: skill, args } => skill_content(&cfg, &target, skill, args)?,
@@ -55,9 +97,7 @@ pub fn run(name: &str, content: Content<'_>, wait: Option<WaitFor>) -> Result<()
         AgentTarget::Remote { record, pane } => {
             send_remote(&cfg, record, pane, &content, wait.is_some())?
         }
-        AgentTarget::Local(agent) => {
-            send_local(&cfg, mux.as_ref(), agent, &content, wait.is_some())?
-        }
+        AgentTarget::Local(agent) => send_local(&cfg, mux, agent, &content, wait.is_some())?,
     };
     let (Some(wait), Some(mut sent)) = (wait, sent) else {
         return Ok(());

@@ -11,7 +11,7 @@ use serde::{Deserialize, Serialize};
 
 use crate::git;
 
-const META_KEY: &str = "stack";
+pub(super) const META_KEY: &str = "stack";
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct StackMemberRecord {
@@ -108,7 +108,23 @@ impl StackRecord {
         Ok(())
     }
 
-    fn load(id: &str) -> Result<Option<Self>> {
+    /// The stacks that were recorded, over or not. A damaged file is skipped.
+    pub fn load_all() -> Result<Vec<Self>> {
+        let dir = crate::xdg::state_dir()?.join("stacks");
+        let entries = match std::fs::read_dir(&dir) {
+            Ok(entries) => entries,
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(Vec::new()),
+            Err(error) => {
+                return Err(error).with_context(|| format!("Failed to read '{}'", dir.display()));
+            }
+        };
+        Ok(entries
+            .flatten()
+            .filter_map(|entry| serde_json::from_slice(&std::fs::read(entry.path()).ok()?).ok())
+            .collect())
+    }
+
+    pub(super) fn load(id: &str) -> Result<Option<Self>> {
         let path = state_path(id)?;
         let json = match std::fs::read(&path) {
             Ok(json) => json,

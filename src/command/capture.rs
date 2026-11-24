@@ -1,23 +1,34 @@
 use anyhow::{Result, anyhow};
 use console::strip_ansi_codes;
 
-use crate::multiplexer::{create_backend, detect_backend};
+use crate::multiplexer::{AgentPane, create_backend, detect_backend};
 use crate::workflow::{self, AgentTarget};
 
 pub fn run(name: &str, lines: u16) -> Result<()> {
     let mux = create_backend(detect_backend());
-    let output = match workflow::resolve_agent_target(name, mux.as_ref())? {
+    match workflow::resolve_agent_target(name, mux.as_ref())? {
         AgentTarget::Remote { record, pane } => {
             let config = crate::config::Config::load(None).unwrap_or_default();
-            crate::remote::agents::capture(&config, &record, pane, lines)?
+            let output = crate::remote::agents::capture(&config, &record, pane, lines)?;
+            print_output(&output, lines);
+            Ok(())
         }
-        AgentTarget::Local(agent) => mux
-            .capture_pane(&agent.pane_id, lines)
-            .ok_or_else(|| anyhow!("Failed to capture pane output"))?,
-    };
+        AgentTarget::Local(agent) => run_local(&agent, lines),
+    }
+}
 
+/// Print the output of a local agent.
+pub fn run_local(agent: &AgentPane, lines: u16) -> Result<()> {
+    let output = create_backend(detect_backend())
+        .capture_pane(&agent.pane_id, lines)
+        .ok_or_else(|| anyhow!("Failed to capture pane output"))?;
+    print_output(&output, lines);
+    Ok(())
+}
+
+fn print_output(output: &str, lines: u16) {
     // Strip ANSI escape codes
-    let stripped = strip_ansi_codes(&output);
+    let stripped = strip_ansi_codes(output);
 
     // Trim trailing blank lines and limit to requested line count.
     // tmux capture-pane may return more lines than requested (it captures
@@ -36,6 +47,4 @@ pub fn run(name: &str, lines: u16) -> Result<()> {
     for line in &trimmed[start..] {
         println!("{line}");
     }
-
-    Ok(())
 }

@@ -91,6 +91,28 @@ workmux rm feat-x
 workmux rm feat-x --only     # the rest stays a stack
 ```
 
+### Looking around
+
+```bash
+workmux stack info           # members of the current worktree's stack
+workmux stack info feat/x    # of another one
+workmux stack ls             # stacks of all projects
+```
+
+`--json` gives the directories in full. [`workmux list`](/reference/commands/list/) has a `STACK` column with the feature and the member when there are stacks.
+
+### Talking to agents
+
+Address the agent of a member by its name, the main worktree's by `main`:
+
+```bash
+workmux stack send portal "the API now returns total, show it"
+workmux stack wait portal --timeout 600
+workmux stack capture portal -n 50
+```
+
+The flags and exit codes are those of `send`, `wait` and `capture`. Outside the stack, pass `--stack feat/x`, or `--stack cms:feat/x` when several projects have the feature.
+
 ### Opening
 
 `-p`, `-P`, `-e`, `--target-name`, `-n` and `--config` apply to the named worktree, the other flags to all. With `-c`, an agent that has no conversation yet starts anew.

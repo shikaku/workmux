@@ -14,6 +14,7 @@ description: Complete reference for all workmux commands
 | [`rename`](/reference/commands/rename/)           | Rename a worktree, its tmux window, and branch      |
 | [`list`](/reference/commands/list/)               | List all worktrees with status                      |
 | [`status`](/reference/commands/status/)           | Query tracked agent status                          |
+| [`stack`](/reference/commands/stack/)             | Show the worktrees of a stack and talk to agents    |
 | [`open`](/reference/commands/open/)               | Open a tmux window for an existing worktree         |
 | [`close`](/reference/commands/close/)             | Close a worktree's tmux window (keeps worktree)     |
 | [`resurrect`](/reference/commands/resurrect/)     | Restore worktree windows after a crash              |
