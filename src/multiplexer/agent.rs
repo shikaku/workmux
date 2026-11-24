@@ -134,6 +134,11 @@ impl AgentProfile for ClaudeProfile {
         true
     }
 
+    // In its vim mode, typed text is read as commands while in normal mode.
+    fn uses_bracketed_paste_for_input(&self) -> bool {
+        true
+    }
+
     fn needs_auto_status(&self) -> bool {
         true
     }
