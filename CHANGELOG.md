@@ -24,6 +24,7 @@ editUrl: https://github.com/raine/workmux/edit/main/CHANGELOG.md
 
 ## Unreleased
 
+- Fix: Paste single-line prompts into Claude Code with `workmux send` and from the dashboard, instead of typing them. With Claude Code's vim mode in normal mode, the start of the text was lost.
 - Fix: Find conversations started in a subdirectory of the worktree with `workmux add --fork`, for Claude Code, Codex and Pi.
 - Fix: Use the nearest [nested config](https://workmux.dev/guide/monorepos/#nested-configuration) from the main worktree when running from a subdirectory of a linked worktree that has no config of its own. Before, only the main worktree's root config was used, so the window opened at the worktree root.
 - UX: Resume `workmux add --fork` conversations in the directory where the new window opens, so a fork from a nested config's subdirectory continues there.
