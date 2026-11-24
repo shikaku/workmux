@@ -40,7 +40,8 @@ pub fn rebase_branch_onto_base(worktree_path: &Path, base_branch: &str) -> Resul
 pub fn merge_squash_in_worktree(worktree_path: &Path, branch_name: &str) -> Result<()> {
     Cmd::new("git")
         .workdir(worktree_path)
-        .args(&["merge", "--squash", branch_name])
+        // `merge.ff=false` would add --no-ff, which git refuses with --squash.
+        .args(&["merge", "--squash", "--ff", branch_name])
         .run()
         .context("Failed to perform squash merge")?;
     Ok(())
