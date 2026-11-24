@@ -7,10 +7,11 @@
 
 use std::path::{Path, PathBuf};
 
-use anyhow::{Context, Result, anyhow, bail};
+use anyhow::{Context, Result, bail};
 
 use super::config::StackMember;
 use super::record::{StackMemberRecord, StackRecord};
+use super::scope::handle_of;
 use super::{MAIN_MEMBER, StackConfig};
 use crate::command::args::StackArgs;
 use crate::config::{Config, ConfigLocation, MuxMode};
@@ -83,7 +84,6 @@ impl From<StackRecord> for ReadyStack {
 
 /// How the windows of members are opened.
 pub struct OpenRequest<'a> {
-    pub main_handle: &'a str,
     pub layout: Option<&'a str>,
     pub agent: Option<&'a str>,
     pub sandbox: bool,
@@ -339,7 +339,7 @@ impl ReadyStack {
                 .iter()
                 .position(|(name, _)| *name == member.name)
                 .map(|index| self.prompts.swap_remove(index).1);
-            match open_member(member, request, prompt) {
+            match open_member(&self.record, member, request, prompt) {
                 Ok(kept) => println!(
                     "✓ {} window for stack member '{}'\n  Worktree: {}",
                     if kept { "Kept existing" } else { "Opened" },
@@ -358,6 +358,7 @@ impl ReadyStack {
 
 /// Open one member's window. Returns whether it was open already.
 fn open_member(
+    record: &StackRecord,
     member: &StackMemberRecord,
     request: &OpenRequest,
     prompt: Option<Prompt>,
@@ -376,39 +377,23 @@ fn open_member(
             );
         }
     }
-    let context = WorkflowContext::new_in(
-        &member.dir,
-        config,
-        crate::multiplexer::create_backend(crate::multiplexer::detect_backend()),
-        location,
-    )?;
+    let context = super::scope::repository_context(&member.worktree, config, location)?;
 
     let mut options = SetupOptions::new(false, false, request.options.run_pane_commands);
     options.focus_window = false;
     options.mode = request.options.mode;
-    let target = target_name(request.main_handle, &member.name);
-    match options.mode {
-        MuxMode::Window => {
-            options.target_window_name = Some(target);
-            options.window_session_name = request.options.window_session_name.clone();
-        }
-        MuxMode::Session => options.target_session_name = Some(target),
+    if options.mode == MuxMode::Window {
+        options.window_session_name = request.options.window_session_name.clone();
     }
-    let file_only = request.prompt_file_only || context.config.prompt_file_only.unwrap_or(false);
-    if !file_only && let Some(prompt) = &prompt {
-        options.prompt_file_path = Some(workflow::write_prompt_file(
-            None,
-            &format!("{}-{}", member.handle, member.name),
-            prompt,
-        )?);
-    }
-    let result = workflow::open(
-        &member.handle,
+    let result = super::open::open_member(
+        record,
+        member,
         &context,
         options,
         false,
         request.mode_override,
-        prompt.as_ref().filter(|_| file_only),
+        prompt.as_ref(),
+        request.prompt_file_only,
         request.agent,
     )?;
     Ok(result.did_switch)
@@ -662,14 +647,7 @@ fn project_dir(worktree: &Path, rel_dir: &Path) -> PathBuf {
     }
 }
 
-fn handle_of(worktree: &Path) -> Result<String> {
-    worktree
-        .file_name()
-        .map(|name| name.to_string_lossy().into_owned())
-        .ok_or_else(|| anyhow!("Worktree '{}' has no name", worktree.display()))
-}
-
-fn target_name(main_handle: &str, member: &str) -> String {
+pub(super) fn target_name(main_handle: &str, member: &str) -> String {
     slug::slugify(format!("{main_handle}-{member}"))
 }
 

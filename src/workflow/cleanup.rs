@@ -165,7 +165,7 @@ fn find_matching_window_targets(
 }
 
 /// Check if the current window/session matches the base handle pattern (including duplicates).
-fn is_inside_matching_target(
+pub fn is_inside_matching_target(
     mux: &dyn Multiplexer,
     prefix: &str,
     target_name: &str,

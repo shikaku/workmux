@@ -460,6 +460,10 @@ enum Commands {
         /// Use an alternate config file for this invocation (still merges with global config)
         #[arg(long, value_hint = clap::ValueHint::FilePath)]
         config: Option<PathBuf>,
+
+        /// Act on this worktree only, without the rest of its stack
+        #[arg(long)]
+        only: bool,
     },
 
     /// Close a worktree's tmux window (keeps the worktree and branch)
@@ -467,6 +471,10 @@ enum Commands {
         /// Worktree name (defaults to current directory if omitted)
         #[arg(value_parser = WorktreeHandleParser::new())]
         name: Option<String>,
+
+        /// Act on this worktree only, without the rest of its stack
+        #[arg(long)]
+        only: bool,
     },
 
     /// Restore worktree windows after a tmux or computer crash
@@ -520,6 +528,10 @@ enum Commands {
         /// Show a system notification on successful merge
         #[arg(long)]
         notification: bool,
+
+        /// Merge this worktree only, without the rest of its stack, and keep it
+        #[arg(long)]
+        only: bool,
     },
 
     /// Rebase a worktree branch onto its base branch
@@ -562,6 +574,10 @@ enum Commands {
         /// Keep the local branch (only remove worktree and tmux window)
         #[arg(short = 'k', long)]
         keep_branch: bool,
+
+        /// Act on this worktree only, without the rest of its stack
+        #[arg(long)]
+        only: bool,
     },
 
     /// List all worktrees
@@ -1309,6 +1325,7 @@ pub fn run() -> Result<()> {
             continue_session,
             prompt,
             config,
+            only,
         } => {
             let mode_override = mode
                 .map(MuxMode::from)
@@ -1325,12 +1342,13 @@ pub fn run() -> Result<()> {
                 continue_session,
                 prompt,
                 config.as_deref(),
+                only,
             )
         }
         Commands::RemoteOperation { remote, ws_id, id } => {
             crate::remote::operation::run(&remote, &ws_id, &id)
         }
-        Commands::Close { name } => command::close::run(name.as_deref()),
+        Commands::Close { name, only } => command::close::run(name.as_deref(), only),
         Commands::Resurrect { dry_run } => command::resurrect::run(dry_run),
         Commands::Merge {
             name,
@@ -1343,6 +1361,7 @@ pub fn run() -> Result<()> {
             no_verify,
             no_hooks,
             notification,
+            only,
         } => command::merge::run(
             name.as_deref(),
             into.as_deref(),
@@ -1354,6 +1373,7 @@ pub fn run() -> Result<()> {
             no_verify,
             no_hooks,
             notification,
+            only,
         ),
         Commands::Rebase { name } => command::rebase::run(name.as_deref()),
         Commands::Remove {
@@ -1362,7 +1382,8 @@ pub fn run() -> Result<()> {
             all,
             force,
             keep_branch,
-        } => command::remove::run(names, gone, all, force, keep_branch),
+            only,
+        } => command::remove::run(names, gone, all, force, keep_branch, only),
         Commands::Rename { names, branch } => {
             reject_remote("rename", names.iter())?;
             command::rename::run(names, branch)

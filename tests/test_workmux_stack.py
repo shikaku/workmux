@@ -87,6 +87,10 @@ class Stack:
         config = {"nerdfont": False, "panes": [{"command": "sleep 300"}], **config}
         (directory / ".workmux.yaml").write_text(yaml.dump(config, sort_keys=False))
 
+    def assert_gone(self, branch: str) -> None:
+        for repo in (self.shop, self.portal):
+            assert branch not in self.branches(repo)
+
     def assert_nothing_created(self, branch: str) -> None:
         for repo in (self.shop, self.portal):
             assert branch not in self.branches(repo)
@@ -106,7 +110,11 @@ def stack(mux_server: MuxEnvironment, workmux_exe_path: Path) -> Stack:
         (directory / "README").write_text(package)
     stack.git(stack.shop, "add", ".")
     stack.git(stack.shop, "commit", "-m", "packages")
-    # Untracked configs, as in the repositories stacks were made for.
+    # Untracked configs and ignored env files, as in the repositories stacks
+    # were made for.
+    for repo in (stack.shop, stack.portal):
+        with (repo / ".git" / "info" / "exclude").open("a") as exclude:
+            exclude.write(".env\npeer.env\n.workmux.yaml\n")
     stack.configure(
         stack.cms,
         post_create=[MAIN_HOOK],
@@ -418,3 +426,558 @@ class TestStackAddFailures:
 
         assert "portal: " in result.stderr
         assert_window_exists(stack.env, "wm-feat-x-ui")
+
+
+def commit(stack: Stack, worktree: Path, name: str, text: str = "x") -> None:
+    (worktree / name).write_text(text)
+    stack.git(worktree, "add", name)
+    stack.git(worktree, "commit", "-m", f"add {name}")
+
+
+def run_in_window(stack: Stack, window: str, cwd: Path, command: str) -> None:
+    """Run workmux in a pane of `window`, which the command may close."""
+    assert isinstance(stack.env, TmuxEnvironment)
+    stack.env.tmux(
+        [
+            "split-window",
+            "-t",
+            window,
+            "-c",
+            str(cwd),
+            f"{stack.exe} {command} > {stack.env.tmp_path}/window-out 2>&1; sleep 300",
+        ]
+    )
+
+
+def add_remotes(stack: Stack) -> None:
+    for repo in (stack.shop, stack.portal):
+        remote = repo.parent / f"{repo.name}.git"
+        stack.git(repo, "init", "--bare", str(remote))
+        stack.git(repo, "remote", "add", "origin", str(remote))
+        stack.git(repo, "push", "-u", "origin", "main")
+
+
+def push(stack: Stack, repo: Path, branch: str) -> None:
+    stack.git(repo, "push", "-u", "origin", branch)
+
+
+def delete_on_remote(stack: Stack, repo: Path, branch: str) -> None:
+    remote = repo.parent / f"{repo.name}.git"
+    stack.git(remote, "branch", "-D", branch)
+
+
+class TestStackRemove:
+    @pytest.mark.parametrize("repo", ["cms", "portal"])
+    def test_removes_every_worktree_from_any_of_them(self, stack: Stack, repo: str):
+        stack.run("add feat/x -b")
+
+        result = stack.run("rm feat-x", cwd=getattr(stack, repo))
+
+        assert "stack member 'portal'" in result.stdout
+        stack.assert_nothing_created("feat/x")
+        assert_window_not_exists(stack.env, "wm-feat-x")
+        assert_window_not_exists(stack.env, "wm-feat-x-portal")
+
+    def test_uncommitted_changes_anywhere_keep_everything(self, stack: Stack):
+        stack.run("add feat/x -b")
+        (stack.worktree(stack.portal, "feat-x") / "README.md").write_text("changed")
+
+        result = stack.run("rm feat-x", expect_fail=True)
+
+        assert "Nothing was removed" in result.stderr
+        assert "portal/feat-x" in result.stderr
+        assert stack.worktree(stack.shop, "feat-x").exists()
+        assert stack.worktree(stack.portal, "feat-x").exists()
+        assert_window_exists(stack.env, "wm-feat-x")
+
+        stack.run("rm feat-x -f")
+        stack.assert_nothing_created("feat/x")
+
+    @pytest.mark.parametrize("answer", ["n", "y"])
+    def test_asks_once_about_unmerged_commits(self, stack: Stack, answer: str):
+        stack.run("add feat/x -b")
+        for repo in (stack.shop, stack.portal):
+            commit(stack, stack.worktree(repo, "feat-x"), "new")
+
+        result = stack.run("rm feat-x", stdin_input=answer)
+
+        assert result.stdout.count("[y/N]") == 1
+        removed = answer == "y"
+        for repo in (stack.shop, stack.portal):
+            assert stack.worktree(repo, "feat-x").exists() != removed
+
+    def test_keep_branch_keeps_every_branch(self, stack: Stack):
+        stack.run("add feat/x -b")
+        stack.run("rm feat-x -k")
+
+        for repo in (stack.shop, stack.portal):
+            assert not stack.worktree(repo, "feat-x").exists()
+            assert "feat/x" in stack.branches(repo)
+
+    def test_only_removes_one_and_leaves_a_smaller_stack(self, stack: Stack):
+        stack.run("add feat/x -b")
+        stack.run("rm feat-x --only")
+
+        assert not stack.worktree(stack.shop, "feat-x").exists()
+        assert stack.worktree(stack.portal, "feat-x").exists()
+
+        stack.run("rm feat-x", cwd=stack.portal)
+        stack.assert_nothing_created("feat/x")
+
+    def test_ordinary_worktrees_can_go_along(self, stack: Stack):
+        stack.run("add feat/x -b")
+        stack.run("add other -b --only")
+
+        stack.run("rm other feat-x")
+
+        stack.assert_nothing_created("feat/x")
+        assert "other" not in stack.branches(stack.shop)
+
+    @pytest.mark.parametrize("window", ["wm-feat-x", "wm-feat-x-portal"])
+    def test_from_a_window_of_the_stack(self, stack: Stack, window: str):
+        stack.run("add feat/x -b")
+        repo = stack.portal if window.endswith("portal") else stack.shop
+
+        run_in_window(stack, window, stack.worktree(repo, "feat-x"), "rm")
+
+        assert poll_until(
+            lambda: not any(
+                stack.worktree(r, "feat-x").exists() for r in (stack.shop, stack.portal)
+            ),
+            timeout=10,
+        )
+        assert poll_until(
+            lambda: "feat/x"
+            not in stack.branches(stack.shop) | stack.branches(stack.portal),
+            timeout=10,
+        )
+        assert_window_not_exists(stack.env, "wm-feat-x")
+        assert_window_not_exists(stack.env, "wm-feat-x-portal")
+
+    def test_current_window_stays_when_another_removal_fails(self, stack: Stack):
+        stack.run("add feat/x -b")
+        stack.configure(stack.portal, pre_remove=["exit 3"])
+
+        run_in_window(stack, "wm-feat-x", stack.worktree(stack.shop, "feat-x"), "rm")
+
+        out = stack.env.tmp_path / "window-out"
+        assert poll_until(
+            lambda: out.exists() and "kept" in out.read_text(), timeout=10
+        )
+        assert stack.worktree(stack.shop, "feat-x").exists()
+        assert_window_exists(stack.env, "wm-feat-x")
+
+    def test_rename_is_refused(self, stack: Stack):
+        stack.run("add feat/x -b")
+
+        result = stack.run("rename feat-x feat-y", cwd=stack.portal, expect_fail=True)
+
+        assert "part of a stack" in result.stderr
+        assert_window_exists(stack.env, "wm-feat-x")
+
+    def test_next_add_forgets_removed_stacks(self, stack: Stack):
+        stack.run("add one -b")
+        stack.run("rm one")
+        stack.run("add two -b")
+
+        state = Path(stack.env.env["XDG_STATE_HOME"]) / "workmux" / "stacks"
+        assert [path.name.split("-")[0] for path in state.iterdir()] == ["two"]
+
+
+class TestStackRemoveBulk:
+    def test_all_removes_stacks_whole(self, stack: Stack):
+        stack.run("add feat/x -b")
+        stack.run("add other -b --only")
+
+        stack.run("rm --all -f")
+
+        stack.assert_nothing_created("feat/x")
+        assert "other" not in stack.branches(stack.shop)
+
+    def test_all_skips_a_stack_with_something_to_lose(self, stack: Stack):
+        stack.run("add feat/x -b")
+        stack.run("add other -b")
+        (stack.worktree(stack.portal, "feat-x") / "README.md").write_text("changed")
+
+        result = stack.run("rm --all", stdin_input="y")
+
+        assert "Keeping the stack 'feat/x'" in result.stdout
+        assert stack.worktree(stack.shop, "feat-x").exists()
+        assert stack.worktree(stack.portal, "feat-x").exists()
+        stack.assert_gone("other")
+
+    def test_all_only_leaves_other_repositories_alone(self, stack: Stack):
+        stack.run("add feat/x -b")
+
+        stack.run("rm --all --only -f")
+
+        assert "feat/x" not in stack.branches(stack.shop)
+        assert stack.worktree(stack.portal, "feat-x").exists()
+
+    def test_gone_waits_for_every_pushed_branch(self, stack: Stack):
+        add_remotes(stack)
+        stack.run("add feat/x -b")
+        for repo in (stack.shop, stack.portal):
+            push(stack, repo, "feat/x")
+
+        assert "No worktrees with gone" in stack.run("rm --gone -f").stdout
+
+        delete_on_remote(stack, stack.shop, "feat/x")
+        result = stack.run("rm --gone -f")
+        assert "upstream branch of portal/feat-x" in result.stdout
+        assert stack.worktree(stack.shop, "feat-x").exists()
+
+        delete_on_remote(stack, stack.portal, "feat/x")
+        stack.run("rm --gone -f")
+        stack.assert_nothing_created("feat/x")
+
+    @pytest.mark.parametrize("repo", ["cms", "portal"])
+    def test_gone_takes_a_member_that_was_never_pushed(self, stack: Stack, repo: str):
+        add_remotes(stack)
+        stack.run("add feat/x -b")
+        push(stack, stack.shop, "feat/x")
+        delete_on_remote(stack, stack.shop, "feat/x")
+
+        stack.run("rm --gone", cwd=getattr(stack, repo), stdin_input="y")
+
+        stack.assert_nothing_created("feat/x")
+
+    def test_gone_keeps_commits_that_were_never_pushed(self, stack: Stack):
+        add_remotes(stack)
+        stack.run("add feat/x -b")
+        commit(stack, stack.worktree(stack.portal, "feat-x"), "new")
+        push(stack, stack.shop, "feat/x")
+        delete_on_remote(stack, stack.shop, "feat/x")
+
+        result = stack.run("rm --gone -f")
+
+        assert "commits not merged" in result.stdout
+        assert stack.worktree(stack.shop, "feat-x").exists()
+        assert stack.worktree(stack.portal, "feat-x").exists()
+
+
+class TestStackOpenClose:
+    def test_close_closes_every_window_that_is_open(self, stack: Stack):
+        stack.run("add feat/x -b")
+        stack.env.kill_window("wm-feat-x")
+
+        stack.run("close feat-x")
+
+        assert_window_not_exists(stack.env, "wm-feat-x-portal")
+        assert stack.worktree(stack.portal, "feat-x").exists()
+        result = stack.run("close feat-x", expect_fail=True)
+        assert "No window of the stack" in result.stderr
+
+    def test_close_only(self, stack: Stack):
+        stack.run("add feat/x -b")
+        stack.run("close feat-x --only", cwd=stack.portal)
+
+        assert_window_exists(stack.env, "wm-feat-x")
+        assert_window_not_exists(stack.env, "wm-feat-x-portal")
+
+    def test_close_from_a_window_of_the_stack(self, stack: Stack):
+        stack.run("add feat/x -b")
+
+        run_in_window(stack, "wm-feat-x", stack.worktree(stack.shop, "feat-x"), "close")
+
+        def open_windows() -> set[str]:
+            assert isinstance(stack.env, TmuxEnvironment)
+            out = stack.env.tmux(["list-windows", "-a", "-F", "#{window_name}"]).stdout
+            return {w for w in out.split() if w.startswith("wm-")}
+
+        assert poll_until(lambda: not open_windows(), timeout=10)
+
+    @pytest.mark.parametrize(
+        "repo, window", [("cms", "wm-feat-x"), ("portal", "wm-feat-x-portal")]
+    )
+    def test_open_opens_all_and_focuses_the_named(
+        self, stack: Stack, repo: str, window: str
+    ):
+        stack.run("add feat/x -b")
+        stack.run("close feat-x")
+
+        stack.run("open feat-x", cwd=getattr(stack, repo))
+
+        assert_window_exists(stack.env, "wm-feat-x")
+        assert_window_exists(stack.env, "wm-feat-x-portal")
+        assert stack.env.get_current_window() == window
+
+    def test_open_only(self, stack: Stack):
+        stack.run("add feat/x -b")
+        stack.run("close feat-x")
+        stack.run("open feat-x -b --only", cwd=stack.portal)
+
+        assert_window_exists(stack.env, "wm-feat-x-portal")
+        assert_window_not_exists(stack.env, "wm-feat-x")
+
+    def test_open_new_duplicates_the_named_window_only(self, stack: Stack):
+        stack.run("add feat/x -b")
+        stack.run("open feat-x -b -n")
+
+        assert_window_exists(stack.env, "wm-feat-x-2")
+        assert_window_not_exists(stack.env, "wm-feat-x-portal-2")
+
+    def test_open_session_mode(self, stack: Stack):
+        stack.run("add feat/x -b --session")
+        stack.run("close feat-x")
+        stack.run("open feat-x -b")
+
+        assert isinstance(stack.env, TmuxEnvironment)
+        assert {"wm-feat-x", "wm-feat-x-portal"} <= set(stack.env.list_sessions())
+
+    def test_open_uses_the_main_project_from_anywhere(self, stack: Stack):
+        stack.configure(
+            stack.cms,
+            panes=[{"command": "touch cms-pane; sleep 300"}],
+            stack={"portal": "../../../portal"},
+        )
+        stack.run("add feat/x -b")
+        stack.run("close feat-x")
+        pane = stack.worktree(stack.shop, "feat-x") / "packages/cms/cms-pane"
+        assert poll_until(pane.exists)
+        pane.unlink()
+
+        stack.run("open feat-x -b", cwd=stack.shop)
+
+        wait_for_file(stack.env, pane, timeout=5)
+
+    def test_run_hooks_wires_the_members_together_again(self, stack: Stack):
+        stack.configure(
+            stack.portal,
+            post_create=[PORTAL_HOOK],
+            panes=[{"command": "cat .env > seen-by-pane; sleep 300"}],
+        )
+        stack.run("add feat/x -b")
+        portal = stack.worktree(stack.portal, "feat-x")
+        wait_for_file(stack.env, portal / "seen-by-pane", timeout=5)
+        stack.run("close feat-x")
+        peer = stack.worktree(stack.shop, "feat-x") / "packages/cms/peer.env"
+        for path in (peer, portal / ".env", portal / "seen-by-pane"):
+            path.unlink()
+
+        # Named by the member: the order is the same.
+        stack.run("open feat-x -b --run-hooks", cwd=stack.portal)
+
+        assert peer.read_text() == "PORT=3900\n"
+        wait_for_file(stack.env, portal / "seen-by-pane", timeout=5)
+        assert poll_until(
+            lambda: (portal / "seen-by-pane").read_text() == "PORT=3900\nMAIN=3300\n"
+        )
+
+    def test_failed_hook_opens_nothing(self, stack: Stack):
+        stack.run("add feat/x -b")
+        stack.run("close feat-x")
+        stack.configure(
+            stack.cms, post_create=["exit 3"], stack={"portal": "../../../portal"}
+        )
+
+        result = stack.run("open feat-x -b --run-hooks", expect_fail=True)
+
+        assert "Nothing was opened" in result.stderr
+        assert_window_not_exists(stack.env, "wm-feat-x")
+        assert_window_not_exists(stack.env, "wm-feat-x-portal")
+
+    def test_member_that_was_never_opened_gets_its_own_name(self, stack: Stack):
+        stack.configure(
+            stack.cms, post_create=["exit 3"], stack={"portal": "../../../portal"}
+        )
+        stack.run("add feat/x -b", expect_fail=True)
+
+        stack.run("open feat-x -b", cwd=stack.portal)
+
+        assert_window_exists(stack.env, "wm-feat-x")
+        assert_window_exists(stack.env, "wm-feat-x-portal")
+
+    def test_prompt_and_continue(
+        self, stack: Stack, fake_agent_installer: FakeAgentInstaller
+    ):
+        fake_agent_installer.install(
+            "claude", '#!/bin/sh\necho "args: $*" > args-seen\nsleep 300\n'
+        )
+        agent = {"agent": "claude", "panes": [{"command": "<agent>"}]}
+        stack.configure(stack.cms, **agent, stack={"portal": "../../../portal"})
+        stack.configure(stack.portal, **agent)
+        stack.run("add feat/x -b")
+        cms = stack.worktree(stack.shop, "feat-x") / "packages" / "cms"
+        portal = stack.worktree(stack.portal, "feat-x")
+        for worktree in (cms, portal):
+            wait_for_file(stack.env, worktree / "args-seen", timeout=5)
+        stack.run("close feat-x")
+        for worktree in (cms, portal):
+            (worktree / "args-seen").unlink()
+
+        result = stack.run("open feat-x -b -c -p for-main")
+
+        for worktree in (cms, portal):
+            wait_for_file(stack.env, worktree / "args-seen", timeout=5)
+        assert poll_until(lambda: "for-main" in (cms / "args-seen").read_text())
+        assert "--continue" in (cms / "args-seen").read_text()
+        assert poll_until(lambda: "args:" in (portal / "args-seen").read_text())
+        # Nothing was said to the member's agent yet.
+        assert "--continue" not in (portal / "args-seen").read_text()
+        assert "for-main" not in (portal / "args-seen").read_text()
+        assert "no conversation to continue" in result.stdout
+
+
+class TestStackMerge:
+    @pytest.mark.parametrize("strategy", ["", "--rebase", "--squash"])
+    def test_merges_every_branch_and_removes_the_stack(
+        self, stack: Stack, strategy: str
+    ):
+        stack.run("add feat/x -b")
+        for repo in (stack.shop, stack.portal):
+            commit(stack, stack.worktree(repo, "feat-x"), f"from-{repo.name}")
+
+        stack.run(f"merge feat-x {strategy}", pre_run_env={"GIT_EDITOR": "true"})
+
+        assert (stack.shop / "from-shop").exists()
+        assert (stack.portal / "from-portal").exists()
+        stack.assert_nothing_created("feat/x")
+        assert_window_not_exists(stack.env, "wm-feat-x")
+        assert_window_not_exists(stack.env, "wm-feat-x-portal")
+
+    @pytest.mark.parametrize("strategy", ["", "--rebase", "--squash"])
+    def test_conflict_keeps_the_stack_until_the_rerun(
+        self, stack: Stack, strategy: str
+    ):
+        stack.run("add feat/x -b")
+        portal = stack.worktree(stack.portal, "feat-x")
+        commit(stack, stack.worktree(stack.shop, "feat-x"), "from-shop")
+        commit(stack, portal, "both", "feature")
+        commit(stack, stack.portal, "both", "main")
+        editor = {"GIT_EDITOR": "true"}
+
+        result = stack.run(
+            f"merge feat-x {strategy}", expect_fail=True, pre_run_env=editor
+        )
+
+        assert "main: merged into 'main'" in result.stdout
+        assert "Not merged: portal" in result.stderr
+        assert (stack.shop / "from-shop").exists()
+        assert stack.worktree(stack.shop, "feat-x").exists()
+        assert portal.exists()
+        assert (stack.portal / "both").read_text() == "main"
+
+        # What a repeated squash would silently undo.
+        stack.git(stack.shop, "rm", "from-shop")
+        stack.git(stack.shop, "commit", "-m", "take it back")
+        if strategy == "--rebase":
+            (portal / "both").write_text("resolved")
+            stack.git(portal, "add", "both")
+            stack.git(portal, "-c", "core.editor=true", "rebase", "--continue")
+        else:
+            subprocess.run(
+                ["git", "merge", "main"], cwd=portal, env=stack.env.env, check=False
+            )
+            (portal / "both").write_text("resolved")
+            stack.git(portal, "add", "both")
+            stack.git(portal, "commit", "-m", "resolve")
+
+        stack.run(f"merge feat-x {strategy}", pre_run_env=editor)
+
+        assert (stack.portal / "both").read_text() == "resolved"
+        assert not (stack.shop / "from-shop").exists()
+        stack.assert_nothing_created("feat/x")
+
+    @pytest.mark.parametrize("strategy", ["", "--squash"])
+    def test_member_without_commits_has_nothing_to_merge(
+        self, stack: Stack, strategy: str
+    ):
+        stack.run("add feat/x -b")
+        commit(stack, stack.worktree(stack.shop, "feat-x"), "from-shop")
+
+        result = stack.run(
+            f"merge feat-x {strategy}", pre_run_env={"GIT_EDITOR": "true"}
+        )
+
+        assert "portal: nothing to merge" in result.stdout
+        stack.assert_nothing_created("feat/x")
+
+    def test_squash_of_a_target_that_was_reset_is_repeated(self, stack: Stack):
+        stack.run("add feat/x -b")
+        commit(stack, stack.worktree(stack.portal, "feat-x"), "from-portal")
+        editor = {"GIT_EDITOR": "true"}
+        stack.run("merge feat-x --squash --keep", pre_run_env=editor)
+        stack.git(stack.portal, "reset", "--hard", "HEAD~1")
+
+        result = stack.run("merge feat-x --squash --keep", pre_run_env=editor)
+        assert "portal: merged into" in result.stdout
+        assert (stack.portal / "from-portal").exists()
+
+        result = stack.run("merge feat-x --squash --keep", pre_run_env=editor)
+        assert "portal: already merged into" in result.stdout
+
+    def test_untracked_files_fail_their_member_alone(self, stack: Stack):
+        stack.run("add feat/x -b")
+        portal = stack.worktree(stack.portal, "feat-x")
+        commit(stack, stack.worktree(stack.shop, "feat-x"), "from-shop")
+        commit(stack, portal, "from-portal")
+        (portal / "untracked").write_text("x")
+
+        result = stack.run("merge feat-x", expect_fail=True)
+
+        assert "untracked files" in result.stderr
+        assert (stack.shop / "from-shop").exists()
+        assert not (stack.portal / "from-portal").exists()
+        assert (portal / "untracked").exists()
+        assert stack.worktree(stack.shop, "feat-x").exists()
+
+    def test_keep_keeps_everything(self, stack: Stack):
+        stack.run("add feat/x -b")
+        commit(stack, stack.worktree(stack.portal, "feat-x"), "from-portal")
+        stack.run("merge feat-x --keep")
+
+        assert (stack.portal / "from-portal").exists()
+        assert stack.worktree(stack.portal, "feat-x").exists()
+        assert_window_exists(stack.env, "wm-feat-x")
+
+    def test_only_merges_one_and_keeps_it(self, stack: Stack):
+        stack.run("add feat/x -b")
+        for repo in (stack.shop, stack.portal):
+            commit(stack, stack.worktree(repo, "feat-x"), f"from-{repo.name}")
+
+        stack.run("merge feat-x --only", cwd=stack.portal)
+
+        assert (stack.portal / "from-portal").exists()
+        assert not (stack.shop / "from-shop").exists()
+        assert stack.worktree(stack.portal, "feat-x").exists()
+
+    def test_into_has_to_exist_everywhere(self, stack: Stack):
+        stack.run("add feat/x -b")
+        commit(stack, stack.worktree(stack.shop, "feat-x"), "from-shop")
+        stack.git(stack.shop, "branch", "release")
+
+        result = stack.run("merge feat-x --into release", expect_fail=True)
+
+        assert "Nothing was merged" in result.stderr
+        assert "portal" in result.stderr
+        assert stack.git(stack.shop, "rev-list", "--count", "main..release") == "0"
+
+        stack.git(stack.portal, "branch", "release")
+        stack.run("merge feat-x --into release")
+        assert stack.git(stack.shop, "rev-list", "--count", "main..release") != "0"
+
+    def test_no_hooks_skips_pre_remove(self, stack: Stack):
+        marker = stack.env.tmp_path / "removed"
+        stack.run("add feat/x -b")
+        stack.configure(stack.portal, pre_remove=[f"touch {marker}"])
+        stack.run("merge feat-x --no-hooks")
+
+        stack.assert_nothing_created("feat/x")
+        assert not marker.exists()
+
+    def test_from_a_window_of_the_stack(self, stack: Stack):
+        stack.run("add feat/x -b")
+        for repo in (stack.shop, stack.portal):
+            commit(stack, stack.worktree(repo, "feat-x"), f"from-{repo.name}")
+
+        run_in_window(stack, "wm-feat-x", stack.worktree(stack.shop, "feat-x"), "merge")
+
+        assert poll_until(
+            lambda: not any(
+                stack.worktree(r, "feat-x").exists() for r in (stack.shop, stack.portal)
+            ),
+            timeout=15,
+        )
+        assert (stack.shop / "from-shop").exists()
+        assert (stack.portal / "from-portal").exists()

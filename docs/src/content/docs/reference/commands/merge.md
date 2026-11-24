@@ -30,6 +30,7 @@ If your workflow uses pull requests, the merge happens on the remote after revie
 | `--notification`       | Show a system notification on successful merge. Useful when delegating merge to an AI agent and you want to be notified when it completes.                                                                                                               |
 | `--rebase`             | Rebase the feature branch onto the target before merging (creates a linear history via fast-forward merge). If conflicts occur, you'll need to resolve them manually and run `git rebase --continue`.                                                    |
 | `--squash`             | Squash all commits from the feature branch into a single commit on the target. You'll be prompted to provide a commit message in your editor.                                                                                                            |
+| `--only`               | Merge this worktree alone when it is part of a [stack](/guide/stacks/), and keep it.                                                                                                                                                                     |
 
 ## Merge strategies
 

@@ -11,6 +11,8 @@ git branch.
 workmux rename [old-name] <new-name> [--branch]
 ```
 
+A worktree of a [stack](/guide/stacks/) cannot be renamed.
+
 ## Arguments
 
 - `[old-name]`: Optional current worktree name (the directory name). Defaults to the current worktree when run from inside one.

@@ -6,12 +6,16 @@ description: Close a tmux window without removing the worktree or branch
 Closes the tmux window for a worktree without removing the worktree or branch. This is useful when you want to temporarily close a window to reduce clutter or free resources, but plan to return to the work later.
 
 ```bash
-workmux close [name]
+workmux close [name] [--only]
 ```
 
 ## Arguments
 
 - `[name]`: Optional worktree name (the directory name). Defaults to current directory if omitted.
+
+## Options
+
+- `--only`: Close this worktree's window alone when it is part of a [stack](/guide/stacks/).
 
 ## Examples
 

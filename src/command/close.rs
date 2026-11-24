@@ -3,7 +3,7 @@ use crate::multiplexer::{MuxHandle, WindowTarget, create_backend, detect_backend
 use crate::{config, git, sandbox};
 use anyhow::{Context, Result, anyhow};
 
-pub fn run(name: Option<&str>) -> Result<()> {
+pub fn run(name: Option<&str>, only: bool) -> Result<()> {
     if crate::remote::node::operation::in_session() {
         anyhow::bail!("the window is on the local machine: run `workmux close <handle>` there");
     }
@@ -20,10 +20,6 @@ pub fn run(name: Option<&str>) -> Result<()> {
         let mux = create_backend(detect_backend());
         return crate::remote::lifecycle::close(mux.as_ref(), &record);
     }
-
-    let config = config::Config::load(None)?;
-    let mux = create_backend(detect_backend());
-    let prefix = config.window_prefix();
 
     // Resolve the handle first. When the user passes a branch name that differs
     // from the worktree directory name, find_worktree resolves through both handle
@@ -50,31 +46,64 @@ pub fn run(name: Option<&str>) -> Result<()> {
         }
     };
 
-    if !git::get_worktree_attachment(&resolved_handle).manages_mux() {
-        return Err(anyhow!(
+    if !only && let Some((record, _)) = crate::stack::find(&resolved_handle, &worktree_path)? {
+        return crate::stack::close::run(&record);
+    }
+    let config = config::Config::load(None)?;
+    close_worktree(&resolved_handle, &worktree_path, &config, name.is_some())
+}
+
+/// The worktree has no window or session to close.
+#[derive(Debug)]
+pub struct NotOpen(String);
+
+impl std::fmt::Display for NotOpen {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str(&self.0)
+    }
+}
+
+impl std::error::Error for NotOpen {}
+
+/// Close the window or session of a worktree of any repository: the one it was
+/// opened with when `named`, else the one the command runs in.
+pub fn close_worktree(
+    resolved_handle: &str,
+    worktree_path: &std::path::Path,
+    config: &config::Config,
+    named: bool,
+) -> Result<()> {
+    let workdir = Some(worktree_path);
+    let mux = create_backend(detect_backend());
+    let prefix = config.window_prefix();
+
+    if !git::get_worktree_attachment_in(resolved_handle, workdir).manages_mux() {
+        return Err(anyhow!(NotOpen(format!(
             "Worktree '{}' has no workmux-managed multiplexer target",
             resolved_handle
-        ));
+        ))));
     }
 
     // Determine if this worktree was created as a session or window
-    let mode = git::get_worktree_mode(&resolved_handle);
+    let mode = git::get_worktree_mode_opt_in(resolved_handle, workdir)
+        .unwrap_or(crate::config::MuxMode::Window);
     let target_name = if mode == crate::config::MuxMode::Session {
-        git::get_worktree_target_session(&resolved_handle)
-            .unwrap_or_else(|| resolved_handle.clone())
+        git::get_worktree_target_session_in(resolved_handle, workdir)
+            .unwrap_or_else(|| resolved_handle.to_string())
     } else {
-        git::get_worktree_target_window(&resolved_handle).unwrap_or_else(|| resolved_handle.clone())
+        git::get_worktree_target_window_in(resolved_handle, workdir)
+            .unwrap_or_else(|| resolved_handle.to_string())
     };
     let window_session = if mode == crate::config::MuxMode::Window {
-        git::get_worktree_window_session(&resolved_handle)
+        git::get_worktree_window_session_in(resolved_handle, workdir)
     } else {
         None
     };
 
     // When no name is provided, prefer the current window/session name
     // This handles duplicate windows/sessions (e.g., wm:feature-2) correctly
-    let (mut full_target_name, mut is_current_target) = match name {
-        Some(_) => {
+    let (mut full_target_name, mut is_current_target) = match named {
+        true => {
             // Explicit name provided - worktree already validated above
             let target = MuxHandle::new(mux.as_ref(), mode, prefix, &target_name);
             let full = target.full_name();
@@ -89,7 +118,7 @@ pub fn run(name: Option<&str>) -> Result<()> {
             };
             (full, is_current)
         }
-        None => {
+        false => {
             // No name provided - check if we're in a workmux window/session
             let target = MuxHandle::new(mux.as_ref(), mode, prefix, &target_name);
             let current_name = target.current_name()?;
@@ -110,7 +139,7 @@ pub fn run(name: Option<&str>) -> Result<()> {
 
     let window_token = if mode == crate::config::MuxMode::Window && mux.supports_window_ownership()
     {
-        git::get_worktree_window_token(&resolved_handle)
+        git::get_worktree_window_token_in(resolved_handle, workdir)
     } else {
         None
     };
@@ -128,7 +157,7 @@ pub fn run(name: Option<&str>) -> Result<()> {
                 token,
                 &expected_full_window_name,
                 window_session.as_deref(),
-                &worktree_path,
+                worktree_path,
             )
         })
         .transpose()?
@@ -138,7 +167,7 @@ pub fn run(name: Option<&str>) -> Result<()> {
     } else {
         None
     };
-    let owned_target = if name.is_none() {
+    let owned_target = if !named {
         current_window_id.as_deref().and_then(|current_id| {
             owned_targets
                 .iter()
@@ -178,16 +207,14 @@ pub fn run(name: Option<&str>) -> Result<()> {
     };
 
     if !target_exists {
-        return Err(anyhow!(
+        return Err(anyhow!(NotOpen(format!(
             "No active {} found for '{}'. The worktree exists but has no open {}.",
-            kind,
-            full_target_name,
-            kind
-        ));
+            kind, full_target_name, kind
+        ))));
     }
 
     // Stop any running containers for this worktree before killing the target.
-    sandbox::stop_containers_for_handle(&resolved_handle);
+    sandbox::stop_containers_for_handle(resolved_handle);
 
     if is_current_target {
         let delay = std::time::Duration::from_millis(100);

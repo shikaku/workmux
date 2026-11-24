@@ -60,10 +60,17 @@ pub fn fetch_remote_in(remote: &str, workdir: Option<&Path>) -> Result<()> {
 
 /// Fetch from remote with prune to update remote-tracking refs
 pub fn fetch_prune() -> Result<()> {
-    Cmd::new("git")
-        .args(&["fetch", "--prune"])
-        .run()
-        .context("Failed to fetch with prune")?;
+    fetch_prune_in(None)
+}
+
+/// Fetch with prune in a specific workdir
+pub fn fetch_prune_in(workdir: Option<&Path>) -> Result<()> {
+    let cmd = Cmd::new("git").args(&["fetch", "--prune"]);
+    let cmd = match workdir {
+        Some(path) => cmd.workdir(path),
+        None => cmd,
+    };
+    cmd.run().context("Failed to fetch with prune")?;
     Ok(())
 }
 
