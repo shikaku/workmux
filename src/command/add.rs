@@ -4,6 +4,8 @@ use crate::multiplexer::{BackendType, MuxHandle, create_backend, detect_backend}
 use crate::prompt::{Prompt, PromptDocument, foreach_from_frontmatter};
 use crate::remote::{Placement, RemoteSpec};
 use crate::spinner;
+use crate::stack::StackRecord;
+use crate::stack::add as stack;
 use crate::template::{
     TemplateEnv, WorktreeSpec, create_template_env, generate_worktree_specs, parse_foreach_matrix,
     render_prompt_body, validate_template_variables,
@@ -24,7 +26,7 @@ use std::os::fd::AsRawFd;
 
 // Re-export the arg types that are used by the CLI
 use super::args::PlacementArgs;
-pub use super::args::{MultiArgs, PromptArgs, RescueArgs, SetupFlags};
+pub use super::args::{MultiArgs, PromptArgs, RescueArgs, SetupFlags, StackArgs};
 
 /// Variable name exposed to templates for stdin input lines
 const STDIN_INPUT_VAR: &str = "input";
@@ -195,7 +197,7 @@ fn check_preconditions(headless: bool) -> Result<()> {
 }
 
 /// Resolve a named layout by replacing `config.panes` with the layout's panes.
-fn resolve_layout(config: &mut config::Config, layout_name: &str) -> Result<()> {
+pub(crate) fn resolve_layout(config: &mut config::Config, layout_name: &str) -> Result<()> {
     let layouts = config.layouts.as_ref().ok_or_else(|| {
         anyhow!(
             "Layout '{}' requested but no layouts are defined in config",
@@ -252,6 +254,7 @@ fn run_headless(
     mode_override: Option<MuxMode>,
     json: bool,
     config_override: Option<&std::path::Path>,
+    stack_args: &StackArgs,
 ) -> Result<()> {
     if crate::sandbox::guest::is_sandbox_guest() {
         bail!("--headless is not supported from inside a sandbox");
@@ -293,6 +296,7 @@ fn run_headless(
         None => branch_name.context("A branch name is required with --headless")?,
     };
     let (config, config_location) = config::Config::load_with_location(None, config_override)?;
+    stack::check_options(&config, stack_args, &[(true, "--headless")])?;
     let mux = create_backend(detect_backend());
     let context = workflow::WorkflowContext::new(config, mux, config_location)?;
     if pr_checkout.is_none()
@@ -436,6 +440,7 @@ pub fn run(
     json: bool,
     config_override: Option<&std::path::Path>,
     remote: Option<RemoteSpec>,
+    stack_args: StackArgs,
 ) -> Result<()> {
     if rescue.with_changes {
         if base.is_some() {
@@ -489,6 +494,7 @@ pub fn run(
             mode_override,
             json,
             config_override,
+            &stack_args,
         );
     }
 
@@ -546,6 +552,17 @@ pub fn run(
     let mut initial_config = config::Config::load_with_override(
         multi.agent.first().map(|s| s.as_str()),
         config_override,
+    )?;
+
+    stack::check_options(
+        &initial_config,
+        &stack_args,
+        &[
+            (remote.is_some(), "--remote"),
+            (multi.agent.len() > 1, "Several --agent flags"),
+            (multi.count.is_some(), "--count"),
+            (multi.foreach.is_some(), "--foreach"),
+        ],
     )?;
 
     // Resolve fork source if --fork is set
@@ -866,6 +883,11 @@ pub fn run(
     if specs.is_empty() {
         return Err(anyhow!("No worktree specifications were generated"));
     }
+    stack::check_options(
+        &initial_config,
+        &stack_args,
+        &[(specs.len() > 1, "Creating several worktrees at once")],
+    )?;
 
     let prompt_template_enabled =
         effective_foreach_rows.is_some() || multi.count.is_some() || multi.agent.len() > 1;
@@ -907,6 +929,7 @@ pub fn run(
         config_override,
         remote: remote.as_ref(),
         rescue: rescue.with_changes.then_some(&rescue),
+        stack_args: &stack_args,
     };
     plan.execute()
 }
@@ -1056,6 +1079,7 @@ struct CreationPlan<'a> {
     remote: Option<&'a RemoteSpec>,
     /// `--with-changes`: move uncommitted changes from the current worktree
     rescue: Option<&'a RescueArgs>,
+    stack_args: &'a StackArgs,
 }
 
 impl<'a> CreationPlan<'a> {
@@ -1199,6 +1223,30 @@ impl<'a> CreationPlan<'a> {
             };
             let resolved_base = self.resolved_base.or(configured_base.as_deref());
 
+            let has_worktree =
+                git::worktree_exists_in(&final_branch_name, Some(&context.execution_dir))?;
+            let planned_stack = if has_worktree {
+                None
+            } else {
+                stack::plan(&stack::AddRequest {
+                    main: &context,
+                    location: location.as_ref(),
+                    config_override: self.config_override.is_some(),
+                    branch: &final_branch_name,
+                    handle: &handle,
+                    explicit_name: self.explicit_name,
+                    cli_base: self.resolved_base.filter(|_| self.remote_branch.is_none()),
+                    main_base: resolved_base,
+                    is_new_branch: self.remote_branch.is_none() && self.rescue.is_none(),
+                    layout: self.layout,
+                    agent: spec.agent.as_deref(),
+                    sandbox: self.sandbox_override,
+                    prompt_file_only: self.prompt_file_only,
+                    options: &self.options,
+                    args: self.stack_args,
+                })?
+            };
+
             if self.dry_run {
                 print_dry_run(
                     &context,
@@ -1210,14 +1258,22 @@ impl<'a> CreationPlan<'a> {
                     self.explicit_name.is_some(),
                     self.rescue,
                 )?;
+                if let Some(planned) = &planned_stack {
+                    planned.print_dry_run(&handle)?;
+                }
                 continue;
             }
 
-            super::announce_hooks(
-                &context.config,
-                Some(&self.options),
-                super::HookPhase::PostCreate,
-            );
+            let announce = || {
+                super::announce_hooks(
+                    &context.config,
+                    Some(&self.options),
+                    super::HookPhase::PostCreate,
+                );
+            };
+            if planned_stack.is_none() {
+                announce();
+            }
 
             if let Some(remote) = self.remote {
                 let remote = RemoteSpec::resolve(&context.config, &remote.name)?;
@@ -1284,6 +1340,17 @@ impl<'a> CreationPlan<'a> {
                 );
             }
 
+            let mut options = self.options.clone();
+            let provisioned_stack = match planned_stack {
+                Some(planned) => {
+                    let provisioned = planned.provision(&options)?;
+                    options.hook_env = provisioned.hook_env();
+                    announce();
+                    Some(provisioned)
+                }
+                None => None,
+            };
+
             let result = workflow::create(
                 &context,
                 workflow::CreateArgs {
@@ -1293,7 +1360,7 @@ impl<'a> CreationPlan<'a> {
                     remote_branch: self.remote_branch,
                     checkout_ref: self.checkout_ref,
                     prompt: prompt_for_spec.as_ref(),
-                    options: self.options.clone(),
+                    options,
                     mode_override,
                     agent: spec.agent.as_deref(),
                     is_explicit_name: self.explicit_name.is_some(),
@@ -1311,7 +1378,24 @@ impl<'a> CreationPlan<'a> {
                     "Failed to create worktree environment for branch '{}'",
                     final_branch_name
                 )
-            })?;
+            });
+            let (result, ready_stack) = match provisioned_stack {
+                Some(provisioned) => {
+                    let (result, ready) =
+                        provisioned.finish(result, &context, &final_branch_name)?;
+                    (result, Some(ready))
+                }
+                None => {
+                    let result = result?;
+                    // `--open-if-exists` on a stack opens all of it.
+                    let record = if has_worktree && !self.stack_args.only {
+                        StackRecord::of_worktree(&result.resolved_handle, &context.execution_dir)?
+                    } else {
+                        None
+                    };
+                    (result, record.map(stack::ReadyStack::from))
+                }
+            };
 
             let full_window_name = result.mux_target_full_name.clone();
 
@@ -1347,6 +1431,17 @@ impl<'a> CreationPlan<'a> {
                 } else {
                     println!("  Original worktree is now clean");
                 }
+            }
+            if let Some(ready) = ready_stack {
+                ready.open(&stack::OpenRequest {
+                    main_handle: &result.resolved_handle,
+                    layout: self.layout,
+                    agent: spec.agent.as_deref(),
+                    sandbox: self.sandbox_override,
+                    prompt_file_only: self.prompt_file_only,
+                    options: &self.options,
+                    mode_override,
+                })?;
             }
         }
 

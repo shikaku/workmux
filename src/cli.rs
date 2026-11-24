@@ -1,4 +1,6 @@
-use crate::command::args::{MultiArgs, PlacementArgs, PromptArgs, RescueArgs, SetupFlags};
+use crate::command::args::{
+    MultiArgs, PlacementArgs, PromptArgs, RescueArgs, SetupFlags, StackArgs,
+};
 use crate::config::{MuxMode, SidebarHeight, SidebarPosition, SidebarWidth};
 use crate::multiplexer::AgentStatus;
 use crate::workflow::pr::{Forge, PrReference};
@@ -364,6 +366,9 @@ enum Commands {
 
         #[command(flatten)]
         placement: PlacementArgs,
+
+        #[command(flatten)]
+        stack: Box<StackArgs>,
 
         /// Use a named pane layout from config instead of default panes
         #[arg(short = 'l', long, conflicts_with = "agent")]
@@ -1253,6 +1258,7 @@ pub fn run() -> Result<()> {
             rescue,
             multi,
             placement,
+            stack,
             layout,
             continue_session,
             fork,
@@ -1291,6 +1297,7 @@ pub fn run() -> Result<()> {
                 json,
                 config.as_deref(),
                 remote,
+                *stack,
             )
         }
         Commands::Open {

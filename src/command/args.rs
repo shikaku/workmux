@@ -113,6 +113,30 @@ pub struct RescueArgs {
 }
 
 #[derive(clap::Args, Debug, Default)]
+pub struct StackArgs {
+    /// Act on this worktree only, without the rest of its stack
+    #[arg(long)]
+    pub only: bool,
+
+    /// Prompt for the agent of a stack member. Can be repeated.
+    #[arg(long, value_name = "MEMBER=TEXT", value_parser = parse_member_value)]
+    pub member_prompt: Vec<(String, String)>,
+
+    /// File with the prompt for the agent of a stack member. Can be repeated.
+    #[arg(long, value_name = "MEMBER=FILE", value_parser = parse_member_value)]
+    pub member_prompt_file: Vec<(String, String)>,
+}
+
+fn parse_member_value(value: &str) -> Result<(String, String), String> {
+    match value.split_once('=') {
+        Some((member, rest)) if !member.is_empty() && !rest.is_empty() => {
+            Ok((member.to_string(), rest.to_string()))
+        }
+        _ => Err("expected MEMBER=VALUE".to_string()),
+    }
+}
+
+#[derive(clap::Args, Debug, Default)]
 pub struct PlacementArgs {
     /// Create the agent on a configured remote (default: the `placement` remote,
     /// or the only configured remote)

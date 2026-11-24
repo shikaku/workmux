@@ -48,6 +48,8 @@ workmux add <branch-name> [flags]
 | `--fork`                       | Fork the last conversation from the current worktree into the new one. The agent resumes with the forked conversation context. Use `--fork=<session-id>` to fork a specific session (prefix matching supported). Supports Claude Code, Codex, and Pi.                                    |
 | `--remote [<name>]`            | Create the workspace on a [remote server](/guide/remote/). Without a name, uses the `placement` remote, or the only configured remote. Put the branch name first (`workmux add my-branch --remote`), since a bare `--remote` followed by the branch takes the branch as the remote name. |
 | `--local`                      | Create the workspace on this machine even when `placement` names a remote.                                                                                                                                                                                                               |
+| `--only`                       | Create this worktree alone in a project with a [stack](/guide/stacks/).                                                                                                                                                                                                                  |
+| `--member-prompt <m>=<text>`   | Prompt for the agent of a [stack](/guide/stacks/) member. Can be repeated. `--member-prompt-file <m>=<file>` reads it from a file.                                                                                                                                                       |
 
 ## Skip options
 
