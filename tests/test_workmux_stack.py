@@ -1170,6 +1170,15 @@ class TestStackMerge:
         assert (stack.shop / "from-shop").exists()
         assert (stack.portal / "from-portal").exists()
 
+    def test_squash_works_with_merge_ff_false(self, stack: Stack):
+        stack.git(stack.shop, "config", "merge.ff", "false")
+        stack.run("add alone -b --only")
+        commit(stack, stack.worktree(stack.shop, "alone"), "from-shop")
+
+        stack.run("merge alone --squash", pre_run_env={"GIT_EDITOR": "true"})
+
+        assert (stack.shop / "from-shop").exists()
+
 
 AGENT_WINDOWS = ("wm-feat-x", "wm-feat-x-portal")
 
