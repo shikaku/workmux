@@ -165,6 +165,8 @@ pub struct SetupOptions {
     pub primary_window: bool,
     /// How to resume a conversation (continue last, fork specific session, or none).
     pub resume_mode: ResumeMode,
+    /// Variables for the post-create hooks besides the standard ones.
+    pub hook_env: Vec<(String, String)>,
 }
 
 impl SetupOptions {
@@ -187,6 +189,7 @@ impl SetupOptions {
             window_token: None,
             primary_window: true,
             resume_mode: ResumeMode::default(),
+            hook_env: Vec::new(),
         }
     }
 
@@ -208,6 +211,7 @@ impl SetupOptions {
             window_token: None,
             primary_window: true,
             resume_mode: ResumeMode::default(),
+            hook_env: Vec::new(),
         }
     }
 
@@ -235,6 +239,7 @@ impl SetupOptions {
             window_token: None,
             primary_window: true,
             resume_mode: ResumeMode::default(),
+            hook_env: Vec::new(),
         }
     }
 

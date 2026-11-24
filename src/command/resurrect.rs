@@ -132,6 +132,7 @@ pub fn run(dry_run: bool) -> Result<()> {
             window_token: None,
             primary_window: true,
             resume_mode: crate::multiplexer::types::ResumeMode::Continue,
+            hook_env: Vec::new(),
         };
 
         info!(

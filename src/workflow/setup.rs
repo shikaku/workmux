@@ -82,13 +82,19 @@ pub fn provision_environment(
         let worktree_path_str = abs_worktree_path.to_string_lossy();
         let project_root_str = abs_project_root.to_string_lossy();
         let config_dir_str = abs_config_dir.to_string_lossy();
-        let hook_env = [
+        let mut hook_env = vec![
             ("WORKMUX_HANDLE", handle),
             ("WM_HANDLE", handle),
             ("WM_WORKTREE_PATH", worktree_path_str.as_ref()),
             ("WM_PROJECT_ROOT", project_root_str.as_ref()),
             ("WM_CONFIG_DIR", config_dir_str.as_ref()),
         ];
+        hook_env.extend(
+            options
+                .hook_env
+                .iter()
+                .map(|(key, value)| (key.as_str(), value.as_str())),
+        );
         for (idx, command) in post_create.iter().enumerate() {
             info!(branch = branch_name, step = idx + 1, total = hooks_run, command = %command, "provision_environment:hook start");
             cmd::shell_command_with_env_mode(
@@ -839,6 +845,7 @@ mod tests {
             window_token: None,
             primary_window: true,
             resume_mode: crate::multiplexer::types::ResumeMode::default(),
+            hook_env: Vec::new(),
         }
     }
 

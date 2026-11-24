@@ -927,6 +927,11 @@ pub struct Config {
     #[serde(default)]
     pub windows: Option<Vec<WindowConfig>>,
 
+    /// Projects of other repositories whose worktrees come along with this
+    /// project's. Project configuration only.
+    #[serde(default)]
+    pub stack: Option<crate::stack::StackConfig>,
+
     /// Executable and arguments used to run lifecycle hook commands.
     /// The hook command is appended as the final argument.
     #[serde(default)]
@@ -3225,6 +3230,12 @@ impl Config {
             placement,
         );
 
+        // A stack belongs to one project.
+        if self.stack.is_some() {
+            tracing::warn!("'stack' in the global config is ignored, put it in .workmux.yaml");
+        }
+        merged.stack = project.stack;
+
         // Layouts: merge maps by key so project layouts extend global ones
         merged.layouts = match (self.layouts, project.layouts) {
             (Some(mut global), Some(proj)) => {
@@ -5382,6 +5393,13 @@ sidebar:
 
         assert_eq!(merged.sidebar.git_status, Some(false));
         assert!(!merged.sidebar.git_status());
+    }
+
+    #[test]
+    fn stack_is_project_only() {
+        let with_stack = || -> Config { serde_yaml::from_str("stack: {api: ../api}").unwrap() };
+        assert!(with_stack().merge(Config::default()).stack.is_none());
+        assert!(Config::default().merge(with_stack()).stack.is_some());
     }
 
     #[test]

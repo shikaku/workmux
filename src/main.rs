@@ -27,6 +27,7 @@ mod sandbox;
 mod shell;
 mod skills;
 mod spinner;
+mod stack;
 mod state;
 mod template;
 #[cfg(test)]

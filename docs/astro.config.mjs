@@ -169,6 +169,7 @@ export default defineConfig({
             { label: "direnv", slug: "guide/direnv" },
             { label: "Monorepos", slug: "guide/monorepos" },
             { label: "Jujutsu (jj)", slug: "guide/jj" },
+            { label: "Stacks", slug: "guide/stacks" },
             {
               label: "Git worktree caveats",
               slug: "guide/git-worktree-caveats",
