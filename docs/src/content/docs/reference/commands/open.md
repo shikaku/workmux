@@ -32,6 +32,7 @@ Use `-b` or `--background` to open without switching away from your current wind
 | `-c, --continue`           | Resume the agent's most recent conversation in this worktree. Injects the appropriate flag for the configured agent (e.g., `--continue` for Claude, `--resume` for Gemini).                                                                                                                                              |
 | `-e, --prompt-editor`      | Open your editor to write the prompt interactively.                                                                                                                                                                                                                                                                      |
 | `--prompt-file-only`       | Write the prompt file to the worktree without injecting it into agent commands.                                                                                                                                                                                                                                          |
+| `--only`                   | Open this worktree alone when it is part of a [stack](/guide/stacks/).                                                                                                                                                                                                                                                   |
 
 ## What happens
 

@@ -1,4 +1,6 @@
 use crate::multiplexer::{create_backend, detect_backend};
+use crate::stack::rm as stack;
+use crate::stack::{StackRecord, find_by_path};
 use crate::workflow::WorkflowContext;
 use crate::{config, git, spinner, workflow};
 use anyhow::{Context, Result, anyhow};
@@ -11,6 +13,7 @@ pub fn run(
     all: bool,
     force: bool,
     keep_branch: bool,
+    only: bool,
 ) -> Result<()> {
     if crate::remote::node::operation::in_session() {
         if gone || all || keep_branch {
@@ -36,14 +39,14 @@ pub fn run(
     let confirm_unmerged = config.confirm_unmerged_removal.unwrap_or(true);
 
     if all {
-        return run_all(force, keep_branch, confirm_unmerged);
+        return run_all(force, keep_branch, confirm_unmerged, only);
     }
 
     if gone {
-        return run_gone(force, keep_branch, confirm_unmerged);
+        return run_gone(force, keep_branch, confirm_unmerged, only);
     }
 
-    run_specified(names, force, keep_branch, confirm_unmerged, config)
+    run_specified(names, force, keep_branch, confirm_unmerged, config, only)
 }
 
 /// Ask the sandbox supervisor to remove this workspace, printing its output.
@@ -75,6 +78,7 @@ fn run_specified(
     keep_branch: bool,
     confirm_unmerged: bool,
     config: config::Config,
+    only: bool,
 ) -> Result<()> {
     // Normalize all inputs (handles "." and other special cases)
     let resolved_names: Vec<String> = if names.is_empty() {
@@ -126,6 +130,8 @@ fn run_specified(
     }
     let local = if local_names.is_empty() {
         Ok(())
+    } else if !only && let Some(targets) = stack::targets(&local_names)? {
+        stack::run(targets, force, keep_branch)
     } else {
         remove_local(local_names, force, keep_branch, confirm_unmerged, config)
     };
@@ -442,11 +448,15 @@ struct BulkRemovableWorktree {
     branch: String,
     handle: String,
     jj: bool,
+    path: PathBuf,
+    /// Set for a worktree of a stack, whose other ones go along with it.
+    target: Option<stack::Target>,
 }
 
 struct BulkRemovalPlan {
     to_remove: Vec<BulkRemovableWorktree>,
     skipped: Vec<BulkSkippedWorktree>,
+    stacks: Vec<StackRecord>,
 }
 
 enum BulkRemovalMode {
@@ -499,6 +509,7 @@ fn collect_bulk_removal_plan(
     force: bool,
     keep_branch: bool,
     confirm_unmerged: bool,
+    only: bool,
 ) -> Result<BulkRemovalPlan> {
     let worktrees = git::list_worktrees()?;
     let main_branch = git::get_default_branch()?;
@@ -507,6 +518,7 @@ fn collect_bulk_removal_plan(
     let mut plan = BulkRemovalPlan {
         to_remove: Vec::new(),
         skipped: Vec::new(),
+        stacks: Vec::new(),
     };
 
     for (path, branch) in worktrees {
@@ -515,6 +527,13 @@ fn collect_bulk_removal_plan(
         }
 
         if path == main_worktree_root {
+            continue;
+        }
+
+        if !only && let Some((record, _)) = find_by_path(&path)? {
+            if !plan.stacks.contains(&record) {
+                plan.stacks.push(record);
+            }
             continue;
         }
 
@@ -531,8 +550,13 @@ fn collect_bulk_removal_plan(
         if jj {
             // The execution path checks the workspace against its target. Git's
             // porcelain and branch heuristics can reject a clean jj workspace.
-            plan.to_remove
-                .push(BulkRemovableWorktree { branch, handle, jj });
+            plan.to_remove.push(BulkRemovableWorktree {
+                branch,
+                handle,
+                jj,
+                path,
+                target: None,
+            });
             continue;
         }
         if !force && path.exists() && git::has_uncommitted_changes(&path)? {
@@ -560,8 +584,24 @@ fn collect_bulk_removal_plan(
             }
         }
 
-        plan.to_remove
-            .push(BulkRemovableWorktree { branch, handle, jj });
+        plan.to_remove.push(BulkRemovableWorktree {
+            branch,
+            handle,
+            jj,
+            path,
+            target: None,
+        });
+    }
+
+    let gone = matches!(mode, BulkRemovalMode::Gone(_));
+    for target in stack::plan_bulk(&plan.stacks, gone, force, keep_branch)? {
+        plan.to_remove.push(BulkRemovableWorktree {
+            branch: target.label(),
+            handle: String::new(),
+            jj: false,
+            path: PathBuf::new(),
+            target: Some(target),
+        });
     }
 
     Ok(plan)
@@ -595,13 +635,33 @@ fn execute_bulk_removals(
     summary
 }
 
+fn execute_across_repositories(
+    to_remove: Vec<BulkRemovableWorktree>,
+    keep_branch: bool,
+) -> Result<BulkRemovalSummary> {
+    let targets = to_remove
+        .into_iter()
+        .map(|worktree| match worktree.target {
+            Some(target) => Ok(target),
+            None => stack::Target::of_worktree(&worktree.path),
+        })
+        .collect::<Result<Vec<_>>>()?;
+    let summary = stack::remove(targets, keep_branch);
+    Ok(BulkRemovalSummary {
+        removed: summary.removed,
+        scheduled: summary.scheduled,
+        failed: summary.failed,
+    })
+}
+
 fn run_bulk_removal(
     mode: BulkRemovalMode,
     force: bool,
     keep_branch: bool,
     confirm_unmerged: bool,
+    only: bool,
 ) -> Result<()> {
-    let plan = collect_bulk_removal_plan(&mode, force, keep_branch, confirm_unmerged)?;
+    let plan = collect_bulk_removal_plan(&mode, force, keep_branch, confirm_unmerged, only)?;
 
     let skipped_uncommitted = split_skipped_worktrees(&plan.skipped, BulkSkipReason::Uncommitted);
     let skipped_unmerged = split_skipped_worktrees(&plan.skipped, BulkSkipReason::Unmerged);
@@ -629,7 +689,15 @@ fn run_bulk_removal(
         return Ok(());
     }
 
-    let summary = execute_bulk_removals(&plan.to_remove, keep_branch, force);
+    let summary = if plan
+        .to_remove
+        .iter()
+        .any(|worktree| worktree.target.is_some())
+    {
+        execute_across_repositories(plan.to_remove, keep_branch)?
+    } else {
+        execute_bulk_removals(&plan.to_remove, keep_branch, force)
+    };
     report_removal_results(&summary);
     if !summary.failed.is_empty() {
         anyhow::bail!("Some worktrees could not be removed");
@@ -638,12 +706,18 @@ fn run_bulk_removal(
 }
 
 /// Remove all managed worktrees (except main)
-fn run_all(force: bool, keep_branch: bool, confirm_unmerged: bool) -> Result<()> {
-    run_bulk_removal(BulkRemovalMode::All, force, keep_branch, confirm_unmerged)
+fn run_all(force: bool, keep_branch: bool, confirm_unmerged: bool, only: bool) -> Result<()> {
+    run_bulk_removal(
+        BulkRemovalMode::All,
+        force,
+        keep_branch,
+        confirm_unmerged,
+        only,
+    )
 }
 
 /// Remove worktrees whose upstream remote branch has been deleted
-fn run_gone(force: bool, keep_branch: bool, confirm_unmerged: bool) -> Result<()> {
+fn run_gone(force: bool, keep_branch: bool, confirm_unmerged: bool, only: bool) -> Result<()> {
     // Fetch with prune to update remote-tracking refs
     spinner::with_spinner("Fetching from remote", git::fetch_prune)?;
     let gone_branches = git::get_gone_branches().unwrap_or_default();
@@ -652,6 +726,7 @@ fn run_gone(force: bool, keep_branch: bool, confirm_unmerged: bool) -> Result<()
         force,
         keep_branch,
         confirm_unmerged,
+        only,
     )
 }
 

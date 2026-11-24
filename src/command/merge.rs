@@ -16,6 +16,7 @@ pub fn run(
     no_verify: bool,
     no_hooks: bool,
     notification: bool,
+    only: bool,
 ) -> Result<()> {
     if crate::remote::node::operation::in_session() {
         return crate::remote::node::operation::submit(
@@ -61,6 +62,7 @@ pub fn run(
         keep || config.merge_keep.unwrap_or(false)
     };
 
+    let cli_strategy = (rebase, squash);
     // Apply default strategy from config if no CLI flags are provided
     if !rebase
         && !squash
@@ -79,6 +81,27 @@ pub fn run(
 
     let mux = create_backend(detect_backend());
     let remote = crate::remote::cache::find_here(&name_to_merge);
+    if remote.is_none()
+        && let Some((record, named)) =
+            crate::stack::find(&name_to_merge, &std::env::current_dir()?)?
+    {
+        return crate::stack::merge::run(
+            &record,
+            &named,
+            &crate::stack::merge::Request {
+                only,
+                into: into_branch,
+                ignore_uncommitted,
+                rebase: cli_strategy.0,
+                squash: cli_strategy.1,
+                keep: effective_keep,
+                cleanup,
+                no_verify,
+                no_hooks,
+                notification,
+            },
+        );
+    }
     let context = WorkflowContext::new(config, mux, None)?;
 
     let skip_hooks = no_verify || no_hooks;

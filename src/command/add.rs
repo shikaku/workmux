@@ -1434,7 +1434,6 @@ impl<'a> CreationPlan<'a> {
             }
             if let Some(ready) = ready_stack {
                 ready.open(&stack::OpenRequest {
-                    main_handle: &result.resolved_handle,
                     layout: self.layout,
                     agent: spec.agent.as_deref(),
                     sandbox: self.sandbox_override,

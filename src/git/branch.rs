@@ -349,6 +349,38 @@ pub fn get_gone_branches() -> Result<HashSet<String>> {
     Ok(gone)
 }
 
+/// The state of a branch's upstream.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Upstream {
+    /// None is configured.
+    Unset,
+    Present,
+    /// Configured, but the remote-tracking branch has been deleted.
+    Gone,
+}
+
+/// The state of the upstream of a local branch in a specific workdir.
+pub fn branch_upstream_in(branch: &str, workdir: Option<&Path>) -> Result<Upstream> {
+    let ref_name = format!("refs/heads/{}", branch);
+    let cmd = Cmd::new("git").args(&[
+        "for-each-ref",
+        "--format=%(upstream)|%(upstream:track)",
+        &ref_name,
+    ]);
+    let cmd = match workdir {
+        Some(path) => cmd.workdir(path),
+        None => cmd,
+    };
+    let output = cmd.run_and_capture_stdout()?;
+    Ok(
+        match output.lines().next().and_then(|line| line.split_once('|')) {
+            Some((_, track)) if track.trim() == "[gone]" => Upstream::Gone,
+            Some((upstream, _)) if !upstream.is_empty() => Upstream::Present,
+            _ => Upstream::Unset,
+        },
+    )
+}
+
 /// Unset the upstream tracking for a branch
 #[allow(dead_code)]
 pub fn unset_branch_upstream(branch_name: &str) -> Result<()> {

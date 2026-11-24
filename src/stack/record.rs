@@ -56,7 +56,16 @@ impl StackRecord {
     /// The stack of the worktree `handle` of the repository at `workdir`.
     pub fn of_worktree(handle: &str, workdir: &Path) -> Result<Option<Self>> {
         match git::get_worktree_meta_in(handle, META_KEY, Some(workdir)) {
-            Some(id) => Self::load(&id),
+            Some(id) => {
+                let record = Self::load(&id)?;
+                if record.is_none() {
+                    eprintln!(
+                        "workmux: the record of the stack '{id}' is gone, so '{handle}' is \
+                         treated as a worktree outside stacks"
+                    );
+                }
+                Ok(record)
+            }
             None => Ok(None),
         }
     }
@@ -69,6 +78,16 @@ impl StackRecord {
                     .as_deref()
                     == Some(self.id.as_str())
         })
+    }
+
+    /// Whether all the worktrees are gone. One on a disk that is not mounted
+    /// is not.
+    fn is_over(&self) -> bool {
+        self.live_members().next().is_none()
+            && self
+                .members
+                .iter()
+                .all(|member| member.worktree.ancestors().nth(2).is_some_and(Path::exists))
     }
 
     /// Write the state file, then point the worktrees at it.
@@ -85,6 +104,7 @@ impl StackRecord {
         for member in &self.members {
             git::set_worktree_meta_in(&member.handle, META_KEY, &self.id, Some(&member.worktree))?;
         }
+        prune(dir);
         Ok(())
     }
 
@@ -100,6 +120,21 @@ impl StackRecord {
         serde_json::from_slice(&json)
             .with_context(|| format!("Failed to parse '{}'", path.display()))
             .map(Some)
+    }
+}
+
+/// Delete the state files of stacks that have no worktrees left.
+fn prune(dir: &Path) {
+    let Ok(entries) = std::fs::read_dir(dir) else {
+        return;
+    };
+    for path in entries.flatten().map(|entry| entry.path()) {
+        let record = std::fs::read(&path)
+            .ok()
+            .and_then(|json| serde_json::from_slice::<StackRecord>(&json).ok());
+        if record.is_some_and(|record| record.is_over()) {
+            let _ = std::fs::remove_file(&path);
+        }
     }
 }
 

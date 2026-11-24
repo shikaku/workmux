@@ -20,6 +20,7 @@ pub fn run(
     continue_session: bool,
     prompt_args: PromptArgs,
     config_override: Option<&std::path::Path>,
+    only: bool,
 ) -> Result<()> {
     if crate::sandbox::guest::is_sandbox_guest() && config_override.is_some() {
         bail!("--config is not supported from inside a sandbox");
@@ -139,6 +140,28 @@ pub fn run(
     for (resolved_name, remote_record) in resolved_names.iter().zip(remote_records) {
         if let Some(record) = remote_record {
             if let Err(e) = crate::remote::lifecycle::open(&context, record, !background) {
+                eprintln!("✗ {:#}", e);
+                errors.push((resolved_name.clone(), e));
+            }
+            continue;
+        }
+
+        if let Some((record, named)) = crate::stack::find(resolved_name, &context.execution_dir)? {
+            let request = crate::stack::open::Request {
+                only,
+                background,
+                run_hooks,
+                force_files,
+                continue_session,
+                mode_override,
+                parent_session: parent_session.as_deref(),
+                new_window,
+                target_name: target_name.as_deref(),
+                prompt: prompt.as_ref(),
+                prompt_file_only,
+                config_override,
+            };
+            if let Err(e) = crate::stack::open::run(&record, &named, &request) {
                 eprintln!("✗ {:#}", e);
                 errors.push((resolved_name.clone(), e));
             }

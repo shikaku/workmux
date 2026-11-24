@@ -78,3 +78,36 @@ The variables hold the directory of the member's project inside its worktree. `-
 | `-n`, `--foreach`, several `-a`, `--remote`, `--headless`                 | Refused, pass `--only`                                                                                                                                                                          |
 
 A sandboxed agent that runs `workmux add` gets the main project's worktree alone.
+
+## Working with a stack
+
+`open`, `close`, `merge` and `rm` act on every worktree of the stack, whichever of them you name and whichever repository you run in. `--only` acts on the named one:
+
+```bash
+workmux close feat-x
+workmux open feat-x          # all windows, with the focus on the named worktree
+workmux merge feat-x         # each repository merges its own branch
+workmux rm feat-x
+workmux rm feat-x --only     # the rest stays a stack
+```
+
+### Opening
+
+`-p`, `-P`, `-e`, `--target-name`, `-n` and `--config` apply to the named worktree, the other flags to all. With `-c`, an agent that has no conversation yet starts anew.
+
+`--run-hooks` goes in the order of `add`: the members' hooks, the main worktree's hooks with `WM_STACK_DIR_<NAME>`, then the windows. Worktrees whose windows are open are left as they are.
+
+### Merging
+
+Each repository merges into its own base branch. A member that cannot be merged does not stop the others, a member without commits has nothing to merge, and a summary comes last. Nothing is removed until everything is merged: resolve the problem and run the command again. It skips what is merged already, including squash merges.
+
+`--into` needs the branch in every repository. `--only` merges one worktree and keeps it, unless `--cleanup` is passed.
+
+### Removing
+
+Everything is checked first. Uncommitted changes in any worktree keep all of them, unless `--force` is passed. Unmerged branches are confirmed together. The worktree whose window runs the command goes last, and stays when another one could not be removed.
+
+- `rm --all` removes stacks whole, with their worktrees in other repositories. A stack with something to lose is skipped.
+- `rm --gone` removes a stack when the upstream branches of all members that had one are gone, and the other members have nothing unmerged. It says what keeps a stack of which only some branches are gone.
+
+A worktree of a stack cannot be renamed. A sandboxed agent's `merge` and `close` act on its own worktree alone.
