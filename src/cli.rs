@@ -2,7 +2,6 @@ use crate::command::args::{
     MultiArgs, PlacementArgs, PromptArgs, RescueArgs, SetupFlags, StackArgs,
 };
 use crate::config::{MuxMode, SidebarHeight, SidebarPosition, SidebarWidth};
-use crate::multiplexer::AgentStatus;
 use crate::workflow::pr::{Forge, PrReference};
 use crate::{claude, command, config, git, nerdfont};
 use anyhow::{Context, Result};
@@ -599,6 +598,9 @@ enum Commands {
         #[arg(value_parser = WorktreeBranchParser::new())]
         filter: Vec<String>,
     },
+
+    /// Show the worktrees of a stack and talk to their agents
+    Stack(command::stack::StackCommandArgs),
 
     /// Get the filesystem path of a worktree
     Path {
@@ -1407,21 +1409,7 @@ pub fn run() -> Result<()> {
             until,
             timeout,
         } => {
-            let wait = if wait {
-                Some(command::send::WaitFor {
-                    until: if until.is_empty() {
-                        vec![AgentStatus::Done, AgentStatus::Waiting]
-                    } else {
-                        until
-                            .iter()
-                            .map(|status| command::wait::parse_status(status))
-                            .collect::<Result<_>>()?
-                    },
-                    timeout: timeout.map(std::time::Duration::from_secs),
-                })
-            } else {
-                None
-            };
+            let wait = command::send::WaitFor::from_flags(wait, &until, timeout)?;
             let content = match &skill {
                 Some(skill) => command::send::Content::Skill {
                     name: skill,
@@ -1555,6 +1543,7 @@ pub fn run() -> Result<()> {
                 Ok(())
             }
         },
+        Commands::Stack(args) => command::stack::run(args),
         Commands::Sandbox(args) => command::sandbox::run(args),
         Commands::Remote(args) => command::remote::run(args),
         Commands::Node(_) => unreachable!("node is dispatched before config load"),

@@ -260,6 +260,15 @@ pub fn resolve_agent_from_snapshot(
     Ok((path, agent))
 }
 
+/// The only agent of the worktree at `worktree`, of any repository. `name` is
+/// what errors call it.
+pub fn resolve_agent_at(name: &str, worktree: &Path, mux: &dyn Multiplexer) -> Result<AgentPane> {
+    let agents = StateStore::new().and_then(|store| store.load_reconciled_agents(mux))?;
+    let paths = git::list_worktrees_with_main_in(Some(worktree))?.canonical_paths();
+    let (_path, agents) = resolve_local_agents(&agents, worktree, &paths);
+    only_agent(name, agents)
+}
+
 /// The one agent of `agents`, which target `name` matched.
 pub fn only_agent(name: &str, agents: Vec<AgentPane>) -> Result<AgentPane> {
     match <[AgentPane; 1]>::try_from(agents) {

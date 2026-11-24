@@ -154,7 +154,8 @@ workmux merge --notification  # show system notification on success
 ```
 
 Merges the branch, deletes the tmux window, removes the worktree, and
-deletes the local branch. Use the `/merge` skill for the full workflow
+deletes the local branch. In a stack (see below) it does so in every
+repository. Use the `/merge` skill for the full workflow
 (commit, rebase, then merge).
 
 ### Remove worktrees
@@ -176,6 +177,42 @@ workmux open --new            # force a new window (creates suffix -2, -3)
 workmux open <name> -p "..."  # open with a prompt for agent panes
 workmux close <name>          # close tmux window, keep worktree
 ```
+
+### Stacks: one feature in several repositories
+
+A project can list projects of other repositories in the `stack` section of
+its `.workmux.yaml`. `workmux add` there creates a worktree in each
+repository, on one branch: the **members** of the stack. The worktree the
+stack was created from is the member `main`.
+
+```bash
+workmux stack info              # members of the current worktree's stack
+workmux stack info --json       # with `dir`: where a member's code is
+workmux stack ls                # stacks of all projects
+workmux list                    # the STACK column shows feature:member
+```
+
+`workmux stack info` fails when the worktree is not part of a stack.
+
+When your task needs a change in another member, look at its code through
+`dir`, and leave the edits to its agent unless you were told otherwise:
+
+```bash
+workmux stack send portal "the API now returns total, show it"
+workmux stack send portal -f task.md --wait   # wait for its turn to finish
+workmux stack wait portal --timeout 600
+workmux stack capture portal -n 50
+```
+
+These take the flags and exit codes of `send`, `wait` and `capture` below.
+From outside the stack, add `--stack <feature>`, or `--stack
+<project>:<feature>` when several projects have the feature.
+
+**`open`, `close`, `merge` and `rm` act on the whole stack**, whichever
+member you name or run in: `workmux merge` merges every repository and then
+removes every worktree, including those other agents work in. Pass `--only`
+to act on one worktree. Do not merge or remove a stack on your own because
+your part is done. `workmux add --only` creates a worktree without a stack.
 
 ### Interact with other agents
 

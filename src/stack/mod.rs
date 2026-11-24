@@ -12,9 +12,10 @@ pub mod open;
 mod record;
 pub mod rm;
 mod scope;
+pub mod select;
 
 pub use config::StackConfig;
-pub use record::StackRecord;
+pub use record::{StackMemberRecord, StackRecord};
 pub use scope::{find, find_by_path};
 
 /// The name of the worktree the stack was created from, among its members.

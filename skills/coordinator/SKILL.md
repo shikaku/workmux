@@ -241,7 +241,11 @@ workmux send myproject:feature-auth "check the edge cases"
 ```
 
 Lifecycle commands (`add`, `open`, `merge`, `remove`, `close`) remain scoped to
-the current repository.
+the current repository, except in a stack: there they act on the worktrees of
+every repository of the stack, and `--only` limits them to one. Address the
+agents of a stack by member name with `workmux stack send`, `wait` and `capture`
+(see the `workmux` skill). A `/merge` sent to one agent of a stack merges and
+removes the whole stack.
 
 ## Workflow Patterns
 

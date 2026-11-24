@@ -1,5 +1,5 @@
 use std::borrow::Cow;
-use std::collections::BTreeSet;
+use std::collections::{BTreeSet, HashMap};
 use std::io::IsTerminal;
 use std::path::{Path, PathBuf};
 
@@ -7,6 +7,7 @@ use crate::config;
 use crate::config::MuxMode;
 use crate::multiplexer::{AgentStatus, EndReason, create_backend, detect_backend};
 use crate::remote::cache::{self, Homecoming, WorkspaceRecord, WorkspaceState};
+use crate::stack::select::Place;
 use crate::util::format_compact_age;
 use crate::workflow::types::AgentStatusSummary;
 use crate::{git, nerdfont, workflow};
@@ -21,6 +22,7 @@ use tabled::{
 struct WorktreeRow {
     project: String,
     branch: String,
+    stack: String,
     age: String,
     pr_status: String,
     agent_status: String,
@@ -30,12 +32,13 @@ struct WorktreeRow {
 }
 
 impl Tabled for WorktreeRow {
-    const LENGTH: usize = 8;
+    const LENGTH: usize = 9;
 
     fn fields(&self) -> Vec<Cow<'_, str>> {
         vec![
             Cow::Borrowed(&self.project),
             Cow::Borrowed(&self.branch),
+            Cow::Borrowed(&self.stack),
             Cow::Borrowed(&self.age),
             Cow::Borrowed(&self.pr_status),
             Cow::Borrowed(&self.agent_status),
@@ -49,6 +52,7 @@ impl Tabled for WorktreeRow {
         vec![
             Cow::Borrowed("PROJECT"),
             Cow::Borrowed("BRANCH"),
+            Cow::Borrowed("STACK"),
             Cow::Borrowed("AGE"),
             Cow::Borrowed("PR"),
             Cow::Borrowed("AGENT"),
@@ -154,6 +158,9 @@ struct JsonWorktree {
     is_open: bool,
     agent_statuses: Vec<AgentStatus>,
     created_at: Option<u64>,
+    /// The worktree's place in its stack.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    stack: Option<Place>,
     /// The remote a remote workspace lives on.
     #[serde(skip_serializing_if = "Option::is_none")]
     remote: Option<String>,
@@ -299,10 +306,18 @@ pub fn run(show_pr: bool, json: bool, all: bool, filter: &[String]) -> Result<()
         return Ok(());
     }
 
+    let roots: BTreeSet<&PathBuf> = worktrees.iter().map(|entry| &entry.project_path).collect();
+    let mut places: HashMap<PathBuf, Place> = roots
+        .into_iter()
+        .flat_map(|root| crate::stack::select::places(root))
+        .collect();
+    let mut place_of = |path: &Path| places.remove(&crate::util::canon_or_self(path));
+
     if json {
         let entries: Vec<JsonWorktree> = worktrees
             .into_iter()
             .map(|entry| {
+                let stack = place_of(&entry.worktree.path);
                 let wt = entry.worktree;
                 JsonWorktree {
                     project: entry.project,
@@ -322,6 +337,7 @@ pub fn run(show_pr: bool, json: bool, all: bool, filter: &[String]) -> Result<()
                         .map(|summary| summary.statuses)
                         .unwrap_or_default(),
                     created_at: wt.created_at,
+                    stack,
                     remote: None,
                 }
             })
@@ -337,6 +353,7 @@ pub fn run(show_pr: bool, json: bool, all: bool, filter: &[String]) -> Result<()
                 is_open: remote_open(record),
                 agent_statuses: row.statuses.clone(),
                 created_at: Some(record.created_at),
+                stack: None,
                 remote: Some(record.remote.clone()),
             }))
             .collect();
@@ -378,6 +395,7 @@ pub fn run(show_pr: bool, json: bool, all: bool, filter: &[String]) -> Result<()
             WorktreeRow {
                 project: entry.project,
                 branch: wt.branch,
+                stack: place_of(&wt.path).map_or("-".to_string(), |place| place.label()),
                 age,
                 pr_status: format_pr_status(wt.pr_info),
                 agent_status: format_agent_status(
@@ -420,6 +438,7 @@ pub fn run(show_pr: bool, json: bool, all: bool, filter: &[String]) -> Result<()
             WorktreeRow {
                 project: project_name(&record.project_root),
                 branch: record.branch.clone(),
+                stack: "-".to_string(),
                 age: format_compact_age(now.saturating_sub(record.created_at)),
                 pr_status: "-".to_string(),
                 agent_status,
@@ -438,13 +457,17 @@ pub fn run(show_pr: bool, json: bool, all: bool, filter: &[String]) -> Result<()
         }))
         .collect();
 
+    let any_stack = display_data.iter().any(|row| row.stack != "-");
     let mut table = Table::new(display_data);
     table
         .with(Style::blank())
-        .modify(Columns::new(0..8), Padding::new(0, 1, 0, 0));
+        .modify(Columns::new(0..9), Padding::new(0, 1, 0, 0));
 
     if !all {
         table.with(Remove::column(ByColumnName::new("PROJECT")));
+    }
+    if !any_stack {
+        table.with(Remove::column(ByColumnName::new("STACK")));
     }
     if !show_pr {
         table.with(Remove::column(ByColumnName::new("PR")));
