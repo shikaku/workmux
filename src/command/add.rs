@@ -1389,7 +1389,11 @@ impl<'a> CreationPlan<'a> {
                     let result = result?;
                     // `--open-if-exists` on a stack opens all of it.
                     let record = if has_worktree && !self.stack_args.only {
-                        StackRecord::of_worktree(&result.resolved_handle, &context.execution_dir)?
+                        StackRecord::of_worktree(
+                            &result.resolved_handle,
+                            &context.execution_dir,
+                            true,
+                        )?
                     } else {
                         None
                     };

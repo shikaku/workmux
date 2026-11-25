@@ -7,7 +7,7 @@ use super::scope;
 use crate::command::close::{NotOpen, close_worktree};
 
 /// Close the windows that are open, the one the command runs in last.
-pub fn run(record: &StackRecord) -> Result<()> {
+pub fn run(record: &StackRecord, quiet: bool) -> Result<()> {
     let mut members = Vec::new();
     for member in record.live_members() {
         let context = member.context(None, None)?;
@@ -29,7 +29,12 @@ pub fn run(record: &StackRecord) -> Result<()> {
             &context.config,
             !is_current,
         ) {
-            Ok(()) => closed += 1,
+            Ok(message) => {
+                closed += 1;
+                if let Some(message) = message.filter(|_| !quiet) {
+                    println!("{message}");
+                }
+            }
             Err(error) if error.is::<NotOpen>() => {}
             Err(error) => errors.push(format!("{}: {error:#}", member.name)),
         }

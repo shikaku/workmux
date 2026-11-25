@@ -25,10 +25,19 @@ pub fn find(name: &str, workdir: &Path) -> Result<Option<(StackRecord, StackMemb
 ///
 /// A sandboxed agent's command acts on its own worktree alone.
 pub fn find_by_path(worktree: &Path) -> Result<Option<(StackRecord, StackMemberRecord)>> {
+    lookup(worktree, true)
+}
+
+/// Like `find_by_path`, for a program that draws on the terminal.
+pub fn find_by_path_quiet(worktree: &Path) -> Result<Option<(StackRecord, StackMemberRecord)>> {
+    lookup(worktree, false)
+}
+
+fn lookup(worktree: &Path, warn: bool) -> Result<Option<(StackRecord, StackMemberRecord)>> {
     if std::env::var_os(crate::frozen_config::FROZEN_CONFIG_ENV).is_some() || !worktree.exists() {
         return Ok(None);
     }
-    let Some(record) = StackRecord::of_worktree(&handle_of(worktree)?, worktree)? else {
+    let Some(record) = StackRecord::of_worktree(&handle_of(worktree)?, worktree, warn)? else {
         return Ok(None);
     };
     let named = record

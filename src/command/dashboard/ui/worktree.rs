@@ -579,6 +579,13 @@ fn render_info_panel(
     ];
     lines.push(Line::from(mux_spans));
 
+    if let Some(stack) = app.worktree_stacks.get(&wt.path) {
+        lines.push(Line::from(vec![
+            Span::styled("Stack   ", label_style),
+            Span::styled(stack.clone(), Style::default().fg(app.palette.text)),
+        ]));
+    }
+
     let paragraph = Paragraph::new(Text::from(lines)).block(block);
     f.render_widget(paragraph, area);
 }

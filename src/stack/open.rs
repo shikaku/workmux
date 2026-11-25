@@ -31,6 +31,8 @@ pub struct Request<'a> {
     pub prompt: Option<&'a Prompt>,
     pub prompt_file_only: bool,
     pub config_override: Option<&'a Path>,
+    /// Print nothing.
+    pub quiet: bool,
 }
 
 /// Open the windows of a stack, the one of `named` first and with the focus.
@@ -138,6 +140,9 @@ fn open_window(
         request.prompt_file_only,
         None,
     )?;
+    if request.quiet {
+        return Ok(());
+    }
     let kind = mode_label(result.mode);
     let outcome = match (result.did_switch, is_named && !request.background) {
         (true, true) => "Switched to existing",

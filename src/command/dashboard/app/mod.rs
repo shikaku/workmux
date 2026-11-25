@@ -144,6 +144,8 @@ pub struct App {
     pub worktree_sort_mode: WorktreeSortMode,
     /// Pending worktree removal (shown in confirmation modal)
     pub pending_remove: Option<RemovePlan>,
+    /// The stacks of the listed worktrees, by path
+    pub worktree_stacks: HashMap<PathBuf, String>,
     pub removals: WorktreeRemovals,
     /// Pending bulk sweep state (shown in sweep modal)
     pub pending_sweep: Option<SweepState>,
@@ -309,6 +311,7 @@ impl App {
             worktree_filter_active: false,
             worktree_sort_mode: WorktreeSortMode::load(),
             pending_remove: None,
+            worktree_stacks: HashMap::new(),
             removals: WorktreeRemovals::default(),
             pending_sweep: None,
             pending_project_picker: None,

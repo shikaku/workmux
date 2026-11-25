@@ -137,6 +137,7 @@ pub fn run(dry_run: bool) -> Result<()> {
             primary_window: true,
             resume_mode: candidate.resume_mode(),
             hook_env: Vec::new(),
+            quiet: false,
         };
 
         info!(

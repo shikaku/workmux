@@ -113,7 +113,7 @@ pub fn run(record: &StackRecord, named: &StackMemberRecord, request: &Request) -
             })
         })
         .collect::<Result<Vec<_>>>()?;
-    let removed = rm::remove(targets, false);
+    let removed = rm::remove(targets, false, false);
     if !removed.failed.is_empty() {
         let failed: Vec<String> = removed
             .failed

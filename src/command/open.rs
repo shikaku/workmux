@@ -160,6 +160,7 @@ pub fn run(
                 prompt: prompt.as_ref(),
                 prompt_file_only,
                 config_override,
+                quiet: false,
             };
             if let Err(e) = crate::stack::open::run(&record, &named, &request) {
                 eprintln!("✗ {:#}", e);
