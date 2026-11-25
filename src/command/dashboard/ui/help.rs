@@ -69,19 +69,46 @@ pub fn render_confirm_remove(f: &mut Frame, app: &App) {
 
     // Title line + spacer
     lines.push(Line::from(vec![Span::styled(
-        format!(" Remove {}?", plan.handle),
+        match &plan.stack {
+            Some(stack) => format!(" Remove stack {}?", stack.feature),
+            None => format!(" Remove {}?", plan.handle),
+        },
         Style::default().fg(palette.text),
     )]));
     lines.push(Line::from(""));
 
     // Warning lines
-    if plan.is_dirty {
+    let stack = plan.stack.iter().flat_map(|stack| &stack.members);
+    let name_width = stack.clone().map(|m| m.name.chars().count()).max();
+    for member in stack {
+        let mut spans = vec![Span::styled(
+            format!(" {:<1$}", member.name, name_width.unwrap_or(0) + 2),
+            Style::default().fg(palette.text),
+        )];
+        if member.uncommitted {
+            spans.push(Span::styled(
+                "uncommitted  ",
+                Style::default().fg(palette.danger),
+            ));
+        }
+        if member.unmerged {
+            spans.push(Span::styled(
+                "unmerged",
+                Style::default().fg(palette.dimmed),
+            ));
+        }
+        lines.push(Line::from(spans));
+    }
+    if plan.stack.is_some() {
+        lines.push(Line::from(""));
+    }
+    if plan.is_dirty && plan.stack.is_none() {
         lines.push(Line::from(vec![Span::styled(
             " Has uncommitted changes.",
             Style::default().fg(palette.danger),
         )]));
     }
-    if plan.is_unmerged {
+    if plan.is_unmerged && plan.stack.is_none() {
         lines.push(Line::from(vec![Span::styled(
             " Has unmerged commits.",
             Style::default().fg(palette.dimmed),
@@ -89,14 +116,19 @@ pub fn render_confirm_remove(f: &mut Frame, app: &App) {
     }
 
     // Branch outcome line
+    let branches = if plan.stack.is_some() {
+        "Branches"
+    } else {
+        "Branch"
+    };
     if plan.keep_branch {
         lines.push(Line::from(vec![Span::styled(
-            " Branch will be kept.",
+            format!(" {branches} will be kept."),
             Style::default().fg(palette.dimmed),
         )]));
     } else {
         lines.push(Line::from(vec![Span::styled(
-            " Branch will be deleted.",
+            format!(" {branches} will be deleted."),
             Style::default().fg(palette.dimmed),
         )]));
     }
@@ -137,7 +169,8 @@ pub fn render_confirm_remove(f: &mut Frame, app: &App) {
 
     // Calculate dimensions
     let height = lines.len() as u16 + 2; // +2 for borders
-    let width = 44;
+    let width = lines.iter().map(Line::width).max().unwrap_or(0) as u16 + 3;
+    let width = width.max(44);
 
     let area = centered_rect(f.area(), width, height);
     let block = popup_block(None, palette);
@@ -260,17 +293,13 @@ pub fn render_sweep(f: &mut Frame, app: &App) {
         let cursor = if i == sweep.cursor { "> " } else { "  " };
         let cursor_style = Style::default().fg(palette.text);
 
-        if candidate.is_dirty {
+        if !candidate.is_selectable() {
             // Dirty: greyed out, not selectable
             lines.push(Line::from(vec![
                 Span::styled(cursor, cursor_style),
                 render_modal_dim_text(
                     palette,
-                    &format!(
-                        "[ ] {} ({}, dirty)",
-                        candidate.handle,
-                        candidate.reason.label()
-                    ),
+                    &format!("[ ] {} {}", candidate.handle, candidate.note()),
                 ),
             ]));
         } else {
@@ -279,7 +308,7 @@ pub fn render_sweep(f: &mut Frame, app: &App) {
             lines.push(Line::from(vec![
                 Span::styled(cursor, cursor_style),
                 Span::styled(format!("{} {} ", checkbox, candidate.handle), style),
-                render_modal_dim_text(palette, &format!("({})", candidate.reason.label())),
+                render_modal_dim_text(palette, &candidate.note()),
             ]));
         }
     }
@@ -309,7 +338,7 @@ pub fn render_sweep(f: &mut Frame, app: &App) {
         .iter()
         .map(|c| {
             // cursor + checkbox + handle + reason
-            2 + 4 + c.handle.len() + c.reason.label().len() + 10
+            2 + 4 + c.handle.len() + c.note().len() + 1
         })
         .max()
         .unwrap_or(30);

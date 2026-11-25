@@ -646,7 +646,7 @@ fn execute_across_repositories(
             None => stack::Target::of_worktree(&worktree.path),
         })
         .collect::<Result<Vec<_>>>()?;
-    let summary = stack::remove(targets, keep_branch);
+    let summary = stack::remove(targets, keep_branch, false);
     Ok(BulkRemovalSummary {
         removed: summary.removed,
         scheduled: summary.scheduled,

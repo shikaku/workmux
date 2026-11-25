@@ -21,6 +21,8 @@ pub enum AppEvent {
     GithubStatus(PathBuf, HashMap<String, BranchSummary>),
     /// Full worktree list from background fetch
     WorktreeList(Vec<WorktreeInfo>),
+    /// The stacks of the listed worktrees, by path
+    WorktreeStacks(HashMap<PathBuf, String>),
     /// Git log preview for a worktree path
     WorktreeLog(PathBuf, String),
     /// Result of a confirmed background removal.
@@ -28,6 +30,9 @@ pub enum AppEvent {
         PathBuf,
         Result<crate::workflow::types::RemoveResult, String>,
     ),
+    /// Result of removing the stack of a worktree: all its worktrees, and
+    /// those that were removed
+    RemoveStackResult(Vec<PathBuf>, Result<crate::stack::rm::Summary, String>),
     /// Result of a background add-worktree operation
     AddWorktreeResult(Result<String, String>),
     /// Result of fetching open PRs for the add-worktree modal
@@ -91,6 +96,25 @@ pub struct SweepCandidate {
     pub reason: SweepReason,
     pub is_dirty: bool,
     pub selected: bool,
+    /// Set for a stack, which is removed whole.
+    pub stack: Option<crate::stack::dashboard::Progress>,
+}
+
+impl SweepCandidate {
+    pub fn is_selectable(&self) -> bool {
+        !self.is_dirty
+    }
+
+    pub fn note(&self) -> String {
+        match &self.stack {
+            Some(stack) if !stack.kept_by.is_empty() => {
+                format!("({}, kept by {})", stack.label, stack.kept_by.join(", "))
+            }
+            Some(stack) => format!("({})", stack.label),
+            None if self.is_dirty => format!("({}, dirty)", self.reason.label()),
+            None => format!("({})", self.reason.label()),
+        }
+    }
 }
 
 /// Why a worktree is a sweep candidate.
@@ -593,6 +617,8 @@ pub struct RemovePlan {
     pub is_unmerged: bool,
     pub keep_branch: bool,
     pub force_armed: bool,
+    /// Set for a worktree of a stack, which is removed whole.
+    pub stack: Option<crate::stack::dashboard::Removal>,
 }
 
 /// Tracks active removals and suppresses completed rows in stale list snapshots.

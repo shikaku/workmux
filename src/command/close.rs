@@ -47,10 +47,14 @@ pub fn run(name: Option<&str>, only: bool) -> Result<()> {
     };
 
     if !only && let Some((record, _)) = crate::stack::find(&resolved_handle, &worktree_path)? {
-        return crate::stack::close::run(&record);
+        return crate::stack::close::run(&record, false);
     }
     let config = config::Config::load(None)?;
-    close_worktree(&resolved_handle, &worktree_path, &config, name.is_some())
+    if let Some(closed) = close_worktree(&resolved_handle, &worktree_path, &config, name.is_some())?
+    {
+        println!("{closed}");
+    }
+    Ok(())
 }
 
 /// The worktree has no window or session to close.
@@ -66,13 +70,14 @@ impl std::fmt::Display for NotOpen {
 impl std::error::Error for NotOpen {}
 
 /// Close the window or session of a worktree of any repository: the one it was
-/// opened with when `named`, else the one the command runs in.
+/// opened with when `named`, else the one the command runs in. Returns what to
+/// say about it, unless the command's own window closes.
 pub fn close_worktree(
     resolved_handle: &str,
     worktree_path: &std::path::Path,
     config: &config::Config,
     named: bool,
-) -> Result<()> {
+) -> Result<Option<String>> {
     let workdir = Some(worktree_path);
     let mux = create_backend(detect_backend());
     let prefix = config.window_prefix();
@@ -237,10 +242,13 @@ pub fn close_worktree(
             mux.kill_session_to(&full_target_name, config.default_session())
                 .context("Failed to close target")?;
         }
-        println!("✓ Closed {} '{}' (worktree kept)", kind, full_target_name);
+        return Ok(Some(format!(
+            "✓ Closed {} '{}' (worktree kept)",
+            kind, full_target_name
+        )));
     }
 
-    Ok(())
+    Ok(None)
 }
 
 fn run_via_rpc(name: &str) -> Result<()> {

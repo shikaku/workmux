@@ -61,6 +61,11 @@ pub fn provision_environment(
     hook_output: cmd::ShellOutput,
 ) -> Result<ProvisionedEnvironment> {
     let effective_working_dir = options.working_dir.as_deref().unwrap_or(worktree_path);
+    let hook_output = if options.quiet {
+        cmd::ShellOutput::Silent
+    } else {
+        hook_output
+    };
 
     apply_file_operations(options, worktree_path, project_root, config)?;
 
@@ -846,6 +851,7 @@ mod tests {
             primary_window: true,
             resume_mode: crate::multiplexer::types::ResumeMode::default(),
             hook_env: Vec::new(),
+            quiet: false,
         }
     }
 

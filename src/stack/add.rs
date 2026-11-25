@@ -64,6 +64,7 @@ pub struct PlannedStack {
 /// The members' worktrees, waiting for the main one.
 pub struct ProvisionedStack {
     project: String,
+    quiet: bool,
     members: Vec<(PlannedMember, StackMemberRecord)>,
 }
 
@@ -201,15 +202,18 @@ impl PlannedStack {
     pub fn provision(self, options: &SetupOptions) -> Result<ProvisionedStack> {
         let mut stack = ProvisionedStack {
             project: self.project,
+            quiet: options.quiet,
             members: Vec::new(),
         };
         for member in self.members {
-            println!(
-                "Creating stack member '{}' ({}): {}",
-                member.name,
-                repo_name(&member.context),
-                member.branch
-            );
+            if !options.quiet {
+                println!(
+                    "Creating stack member '{}' ({}): {}",
+                    member.name,
+                    repo_name(&member.context),
+                    member.branch
+                );
+            }
             match provision_member(&member, options) {
                 Ok(record) => stack.members.push((member, record)),
                 Err(error) => {
@@ -311,6 +315,7 @@ impl ProvisionedStack {
                 },
             );
             match result {
+                Ok(_) if self.quiet => {}
                 Ok(_) => println!("Removed stack member '{}'", member.name),
                 Err(cleanup) => {
                     error = error.context(format!(
@@ -340,6 +345,7 @@ impl ReadyStack {
                 .position(|(name, _)| *name == member.name)
                 .map(|index| self.prompts.swap_remove(index).1);
             match open_member(&self.record, member, request, prompt) {
+                Ok(_) if request.options.quiet => {}
                 Ok(kept) => println!(
                     "✓ {} window for stack member '{}'\n  Worktree: {}",
                     if kept { "Kept existing" } else { "Opened" },
@@ -512,12 +518,16 @@ fn branch_conflicts(members: &[PlannedMember], request: &AddRequest) -> Vec<Stri
 }
 
 fn provision_member(member: &PlannedMember, options: &SetupOptions) -> Result<StackMemberRecord> {
-    let options = SetupOptions::new(options.run_hooks, options.run_file_ops, false);
-    crate::command::announce_hooks(
-        &member.context.config,
-        Some(&options),
-        crate::command::HookPhase::PostCreate,
-    );
+    let quiet = options.quiet;
+    let mut options = SetupOptions::new(options.run_hooks, options.run_file_ops, false);
+    options.quiet = quiet;
+    if !quiet {
+        crate::command::announce_hooks(
+            &member.context.config,
+            Some(&options),
+            crate::command::HookPhase::PostCreate,
+        );
+    }
     let result = workflow::create_headless(
         &member.context,
         workflow::CreateArgs {

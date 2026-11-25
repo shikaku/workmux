@@ -7,6 +7,7 @@
 pub mod add;
 pub mod close;
 mod config;
+pub mod dashboard;
 pub mod merge;
 pub mod open;
 mod record;

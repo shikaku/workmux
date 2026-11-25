@@ -31,6 +31,8 @@ pub struct Losses {
 #[derive(Default)]
 pub struct Summary {
     pub removed: usize,
+    /// Roots of the worktrees that were removed.
+    pub paths: Vec<PathBuf>,
     pub scheduled: usize,
     pub failed: Vec<(String, String)>,
 }
@@ -103,7 +105,7 @@ pub fn run(targets: Vec<Target>, force: bool, keep_branch: bool) -> Result<()> {
         print_list(&targets);
     }
 
-    let summary = remove(targets, keep_branch);
+    let summary = remove(targets, keep_branch, false);
     if summary.failed.is_empty() {
         return Ok(());
     }
@@ -120,7 +122,7 @@ pub fn run(targets: Vec<Target>, force: bool, keep_branch: bool) -> Result<()> {
 
 /// Remove `targets`, the one whose window the command runs in last. That one
 /// stays when another could not be removed: its window shows why.
-pub fn remove(mut targets: Vec<Target>, keep_branch: bool) -> Summary {
+pub fn remove(mut targets: Vec<Target>, keep_branch: bool, quiet: bool) -> Summary {
     let mut summary = Summary::default();
     let current = targets.iter().position(|target| {
         scope::is_current(&target.context, &target.handle, &target.worktree).unwrap_or(false)
@@ -137,9 +139,12 @@ pub fn remove(mut targets: Vec<Target>, keep_branch: bool) -> Summary {
             ));
             break;
         }
-        match target.remove(keep_branch) {
+        match target.remove(keep_branch, quiet) {
             Ok(true) => summary.scheduled += 1,
-            Ok(false) => summary.removed += 1,
+            Ok(false) => {
+                summary.removed += 1;
+                summary.paths.push(target.worktree.clone());
+            }
             Err(error) => summary.failed.push((target.label(), format!("{error:#}"))),
         }
     }
@@ -266,6 +271,10 @@ impl Target {
         })
     }
 
+    pub(super) fn worktree(&self) -> &Path {
+        &self.worktree
+    }
+
     pub fn label(&self) -> String {
         let repo = self
             .context
@@ -286,7 +295,7 @@ impl Target {
     }
 
     /// The branch checked out in the worktree; `None` for a detached HEAD.
-    fn branch(&self) -> Result<Option<String>> {
+    pub(super) fn branch(&self) -> Result<Option<String>> {
         git::worktree_branch_in(&self.worktree, &self.context.execution_dir)
     }
 
@@ -303,7 +312,7 @@ impl Target {
     }
 
     /// The branch and its base, if it has commits the base does not.
-    fn unmerged(&self) -> Result<Option<(String, String)>> {
+    pub(super) fn unmerged(&self) -> Result<Option<(String, String)>> {
         let Some(branch) = self.branch()? else {
             return Ok(None);
         };
@@ -317,7 +326,7 @@ impl Target {
         Ok(unmerged.contains(&branch).then_some((branch, base)))
     }
 
-    fn upstream(&self) -> Result<git::Upstream> {
+    pub(super) fn upstream(&self) -> Result<git::Upstream> {
         match self.branch()? {
             Some(branch) => git::branch_upstream_in(&branch, Some(&self.context.execution_dir)),
             None => Ok(git::Upstream::Unset),
@@ -325,7 +334,11 @@ impl Target {
     }
 
     /// Returns whether the removal was only scheduled.
-    fn remove(&self, keep_branch: bool) -> Result<bool> {
+    fn remove(&self, keep_branch: bool, quiet: bool) -> Result<bool> {
+        if quiet {
+            let result = workflow::remove_quiet(&self.handle, true, keep_branch, &self.context)?;
+            return Ok(result.cleanup_scheduled);
+        }
         crate::command::announce_hooks(
             &self.context.config,
             None,

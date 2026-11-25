@@ -54,11 +54,12 @@ impl StackRecord {
     }
 
     /// The stack of the worktree `handle` of the repository at `workdir`.
-    pub fn of_worktree(handle: &str, workdir: &Path) -> Result<Option<Self>> {
+    /// Says that the record is gone when `warn` is set.
+    pub fn of_worktree(handle: &str, workdir: &Path, warn: bool) -> Result<Option<Self>> {
         match git::get_worktree_meta_in(handle, META_KEY, Some(workdir)) {
             Some(id) => {
                 let record = Self::load(&id)?;
-                if record.is_none() {
+                if record.is_none() && warn {
                     eprintln!(
                         "workmux: the record of the stack '{id}' is gone, so '{handle}' is \
                          treated as a worktree outside stacks"

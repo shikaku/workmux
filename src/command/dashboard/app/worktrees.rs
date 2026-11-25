@@ -97,6 +97,7 @@ fn run_add_worktree_job(
             let (config, config_location) =
                 crate::config::Config::load_with_location_from(&repo_path, None)?;
             crate::remote::reject_remote_placement(&config)?;
+            let location = config_location.clone();
             let ctx = workflow::WorkflowContext::new_in(
                 &repo_path,
                 config.clone(),
@@ -108,8 +109,12 @@ fn run_add_worktree_job(
             options.focus_window = false;
             options.mode = config.mode();
 
-            let result = workflow::create(
+            // The base is shown filled in; only another one was chosen.
+            let default_base = default_add_worktree_base(&repo_path);
+            let result = crate::stack::dashboard::create(
                 &ctx,
+                location.as_ref(),
+                base_branch.as_deref().filter(|base| *base != default_base),
                 workflow::CreateArgs {
                     branch_name: &name,
                     handle: &handle,
@@ -157,6 +162,7 @@ fn run_add_worktree_job(
             // repository (origin), not the head it was populated from.
             let base_branch = crate::workflow::pr::pr_base_branch(&pr_details.base_ref_name);
 
+            let location = config_location.clone();
             let ctx = workflow::WorkflowContext::new_in(
                 &repo_path,
                 config.clone(),
@@ -168,8 +174,10 @@ fn run_add_worktree_job(
             options.focus_window = false;
             options.mode = config.mode();
 
-            let result = workflow::create(
+            let result = crate::stack::dashboard::create(
                 &ctx,
+                location.as_ref(),
+                None,
                 workflow::CreateArgs {
                     branch_name: &local_branch,
                     handle: &handle,
@@ -219,7 +227,7 @@ fn spawn_add_worktree_job(
     tx: mpsc::Sender<AppEvent>,
 ) {
     std::thread::spawn(move || {
-        let result = run_add_worktree_job(job, repo_path, mux).map_err(|e| e.to_string());
+        let result = run_add_worktree_job(job, repo_path, mux).map_err(|e| format!("{e:#}"));
         let _ = tx.send(AppEvent::AddWorktreeResult(result));
     });
 }
@@ -276,7 +284,10 @@ impl App {
             if let Ok(worktrees) =
                 workflow::list_in(&config, mux.as_ref(), false, &[], repo_override.as_deref())
             {
+                let root = worktrees.iter().find(|wt| wt.is_main);
+                let stacks = root.map(|main| crate::stack::dashboard::labels(&main.path));
                 let _ = tx.send(AppEvent::WorktreeList(worktrees));
+                let _ = tx.send(AppEvent::WorktreeStacks(stacks.unwrap_or_default()));
             }
         });
     }
@@ -410,10 +421,9 @@ impl App {
                 let Some(agent) = self.agents.get(selected) else {
                     return;
                 };
-                let agent_path = &agent.path;
                 self.worktrees
                     .iter()
-                    .find(|w| w.path == *agent_path)
+                    .find(|w| self.works_in(agent, &w.path))
                     .cloned()
             }
         };
@@ -427,13 +437,33 @@ impl App {
             return;
         }
 
-        let is_dirty = git::has_uncommitted_changes(&worktree.path).unwrap_or(true);
+        let stack = match crate::stack::dashboard::Removal::of(&worktree.path) {
+            Ok(stack) => stack,
+            Err(error) => {
+                self.status_message = Some((
+                    format!("Cannot read the stack of '{}': {error:#}", worktree.handle),
+                    std::time::Instant::now(),
+                ));
+                return;
+            }
+        };
+        let (is_dirty, is_unmerged) = match &stack {
+            Some(stack) => (
+                stack.members.iter().any(|member| member.uncommitted),
+                stack.members.iter().any(|member| member.unmerged),
+            ),
+            None => (
+                git::has_uncommitted_changes(&worktree.path).unwrap_or(true),
+                worktree.has_unmerged,
+            ),
+        };
 
         self.pending_remove = Some(RemovePlan {
+            stack,
             handle: worktree.handle.clone(),
             path: worktree.path.clone(),
             is_dirty,
-            is_unmerged: worktree.has_unmerged,
+            is_unmerged,
             keep_branch: false,
             force_armed: false,
         });
@@ -464,6 +494,24 @@ impl App {
         // Dirty worktrees require force to be armed
         if plan.is_dirty && !plan.force_armed {
             self.pending_remove = Some(plan);
+            return;
+        }
+
+        if let Some(stack) = &plan.stack {
+            let paths: Vec<PathBuf> = stack.members.iter().map(|m| m.path.clone()).collect();
+            if paths.iter().any(|path| self.removals.contains(path)) {
+                return;
+            }
+            for path in &paths {
+                self.removals.start(path.clone());
+            }
+            let tx = self.event_tx.clone();
+            std::thread::spawn(move || {
+                let result =
+                    crate::stack::dashboard::remove(&plan.path, plan.keep_branch, plan.force_armed)
+                        .map_err(|error| format!("{error:#}"));
+                let _ = tx.send(AppEvent::RemoveStackResult(paths, result));
+            });
             return;
         }
 
@@ -510,6 +558,44 @@ impl App {
         self.trigger_worktree_refetch();
     }
 
+    pub(super) fn handle_remove_stack_result(
+        &mut self,
+        paths: Vec<PathBuf>,
+        result: Result<crate::stack::rm::Summary, String>,
+    ) {
+        let removed = match &result {
+            Ok(summary) => summary.paths.as_slice(),
+            Err(_) => &[],
+        };
+        for path in &paths {
+            self.removals.finish(path, removed.contains(path));
+        }
+        self.all_worktrees.retain(|wt| !removed.contains(&wt.path));
+        self.apply_worktree_filters();
+        let failures: Vec<String> = match &result {
+            Ok(summary) => summary
+                .failed
+                .iter()
+                .map(|(label, error)| format!("{label}: {error}"))
+                .collect(),
+            Err(error) => vec![error.clone()],
+        };
+        let message = match &result {
+            _ if !failures.is_empty() => Some(format!(
+                "Failed to remove the stack: {}",
+                failures.join("; ")
+            )),
+            Ok(summary) if summary.scheduled > 0 => {
+                Some("Removal of the stack's last worktree is scheduled".to_string())
+            }
+            _ => None,
+        };
+        if let Some(message) = message {
+            self.status_message = Some((message, std::time::Instant::now()));
+        }
+        self.trigger_worktree_refetch();
+    }
+
     /// Close the mux window/session for the selected worktree without removing it.
     pub fn close_selected_worktree_window(&mut self) {
         let Some(selected) = self.worktree_table_state.selected() else {
@@ -519,7 +605,22 @@ impl App {
             return;
         };
 
-        if worktree.is_main || !worktree.has_mux_window || self.removals.contains(&worktree.path) {
+        if worktree.is_main || self.removals.contains(&worktree.path) {
+            return;
+        }
+        match crate::stack::dashboard::close(&worktree.path) {
+            Ok(false) => {}
+            Ok(true) => {
+                self.trigger_worktree_refetch();
+                return;
+            }
+            Err(error) => {
+                self.status_message = Some((format!("{error:#}"), std::time::Instant::now()));
+                self.trigger_worktree_refetch();
+                return;
+            }
+        }
+        if !worktree.has_mux_window {
             return;
         }
 
@@ -584,8 +685,45 @@ impl App {
 
         let mut candidates: Vec<SweepCandidate> = Vec::new();
 
+        let is_pr_done = |repo: &Path, branch: &str| {
+            self.pr_statuses
+                .get(repo)
+                .and_then(|prs| prs.get(branch))
+                .is_some_and(|pr| matches!(pr.state.as_str(), "MERGED" | "CLOSED"))
+        };
+        let stacks = self
+            .all_worktrees
+            .iter()
+            .find(|wt| wt.is_main)
+            .map(|main| crate::stack::dashboard::progress(&main.path, &is_pr_done))
+            .unwrap_or_default();
+        let in_stacks: std::collections::HashSet<PathBuf> =
+            stacks.iter().flat_map(|s| s.paths.clone()).collect();
+        for stack in stacks {
+            // A filter hides rows, and what is hidden is not swept.
+            let Some(listed) = self
+                .worktrees
+                .iter()
+                .find(|wt| stack.paths.contains(&wt.path))
+            else {
+                continue;
+            };
+            let is_going = stack.paths.iter().any(|path| self.removals.contains(path));
+            if stack.any_done && !is_going {
+                let is_kept = !stack.kept_by.is_empty();
+                candidates.push(SweepCandidate {
+                    handle: stack.feature.clone(),
+                    path: listed.path.clone(),
+                    reason: SweepReason::MergedLocally,
+                    is_dirty: is_kept,
+                    selected: !is_kept,
+                    stack: Some(stack),
+                });
+            }
+        }
+
         for wt in &self.worktrees {
-            if wt.is_main || self.removals.contains(&wt.path) {
+            if wt.is_main || self.removals.contains(&wt.path) || in_stacks.contains(&wt.path) {
                 continue;
             }
 
@@ -622,6 +760,7 @@ impl App {
                 reason,
                 is_dirty,
                 selected: !is_dirty, // Pre-select non-dirty candidates
+                stack: None,
             });
         }
 
@@ -635,7 +774,7 @@ impl App {
     pub fn sweep_toggle(&mut self) {
         if let Some(ref mut sweep) = self.pending_sweep
             && let Some(candidate) = sweep.candidates.get_mut(sweep.cursor)
-            && !candidate.is_dirty
+            && candidate.is_selectable()
         {
             candidate.selected = !candidate.selected;
         }
@@ -663,11 +802,11 @@ impl App {
             return;
         };
 
-        let paths_to_remove: Vec<(String, PathBuf)> = sweep
+        let paths_to_remove: Vec<(String, PathBuf, bool)> = sweep
             .candidates
             .into_iter()
             .filter(|c| c.selected)
-            .map(|c| (c.handle, c.path))
+            .map(|c| (c.handle, c.path, c.stack.is_some()))
             .collect();
 
         if paths_to_remove.is_empty() {
@@ -690,9 +829,18 @@ impl App {
                 scheduled: 0,
             };
             let mut failures = 0;
-            for (i, (handle, path)) in paths_to_remove.iter().enumerate() {
+            for (i, (handle, path, is_stack)) in paths_to_remove.iter().enumerate() {
                 let _ = tx.send(AppEvent::SweepProgressUpdate(i + 1, total, handle.clone()));
 
+                if *is_stack {
+                    match crate::stack::dashboard::remove(path, false, false) {
+                        Ok(summary) if !summary.failed.is_empty() => failures += 1,
+                        Ok(summary) if summary.scheduled > 0 => outcome.scheduled += 1,
+                        Ok(_) => outcome.completed += 1,
+                        Err(_) => failures += 1,
+                    }
+                    continue;
+                }
                 match remove_worktree(handle, path, false, mux.clone()) {
                     Ok(result) if result.cleanup_scheduled => outcome.scheduled += 1,
                     Ok(_) => outcome.completed += 1,
@@ -957,6 +1105,13 @@ impl App {
         self.trigger_worktree_refetch();
     }
 
+    /// Whether an agent works in a listed worktree, or in a package of it.
+    fn works_in(&self, agent: &crate::multiplexer::AgentPane, worktree: &Path) -> bool {
+        let listed = self.all_worktrees.iter().map(|wt| &wt.path);
+        crate::util::owning_worktree(&crate::util::canon_or_self(&agent.path), listed)
+            .is_some_and(|owner| owner == worktree)
+    }
+
     /// Open a multiplexer window or session for the selected worktree.
     pub fn open_selected_worktree(&mut self) {
         let Some(selected) = self.worktree_table_state.selected() else {
@@ -971,10 +1126,14 @@ impl App {
         }
 
         let result = (|| -> anyhow::Result<_> {
+            if crate::stack::dashboard::open(&worktree.path)? {
+                return Ok(());
+            }
             let ctx = worktree_context(&worktree.path, self.mux.clone())?;
             let mut options = workflow::types::SetupOptions::new(false, false, true);
             options.mode = ctx.config.mode();
-            workflow::open(&worktree.handle, &ctx, options, false, None, None, None)
+            workflow::open(&worktree.handle, &ctx, options, false, None, None, None)?;
+            Ok(())
         })();
 
         match result {
@@ -1009,7 +1168,11 @@ impl App {
         }
 
         // Try agent pane first for direct pane targeting
-        if let Some(agent) = self.all_agents.iter().find(|a| a.path == worktree.path) {
+        if let Some(agent) = self
+            .all_agents
+            .iter()
+            .find(|a| self.works_in(a, &worktree.path))
+        {
             let target = agent.pane_id.clone();
             self.switch_to_pane_and_track(&target);
             return;

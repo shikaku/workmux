@@ -228,6 +228,7 @@ fn create_impl(
                 primary_window: options.primary_window,
                 resume_mode: options.resume_mode.clone(),
                 hook_env: options.hook_env.clone(),
+                quiet: options.quiet,
             };
             let file_only_prompt = if prompt_file_only { prompt } else { None };
             return super::open::open(

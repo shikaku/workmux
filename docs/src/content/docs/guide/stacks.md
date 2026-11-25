@@ -27,7 +27,7 @@ Each entry is a member name and the directory of its project. A relative path st
 
 The section only works in a project config, and a member's own `stack` section is not followed.
 
-Only `workmux add` creates stacks. `a` in the dashboard creates one worktree.
+`a` in the [dashboard](/guide/dashboard/) does the same as `workmux add` in the directory the dashboard was opened in, or in the root of the project chosen with `p`.
 
 ### Two worktrees of one repository
 
@@ -122,6 +122,14 @@ The flags and exit codes are those of `send`, `wait` and `capture`. Outside the 
 `--run-hooks` goes in the order of `add`: the members' hooks, the main worktree's hooks with `WM_STACK_DIR_<NAME>`, then the windows. Worktrees whose windows are open are left as they are.
 
 After a crash, `workmux resurrect` opens the whole stack when one of its worktrees lost a window with an agent, also the worktrees of other repositories and those without an agent. Run it in a repository where an agent worked.
+
+### In the dashboard
+
+The Worktrees tab acts on whole stacks too. It lists one project, and the details below the list name the members of the selected worktree's stack.
+
+- `r` shows what each member would lose and removes all of them. Uncommitted changes in any need `f`. For one worktree alone there is `workmux rm --only`.
+- `Enter` goes to the worktree's agent, or else opens the windows of the stack and focuses the selected one. `c` closes them all.
+- `R` offers a stack as one row, which can be selected when every member is merged, closed or gone and has nothing uncommitted. Otherwise the row says what keeps it.
 
 ### Merging
 

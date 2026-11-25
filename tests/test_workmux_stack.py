@@ -1433,6 +1433,263 @@ class TestStackResurrect:
         assert_window_exists(agents.env, "wm-solo")
 
 
+class Dashboard:
+    """The real dashboard, on the Worktrees tab, in a window of its own."""
+
+    WINDOW = "dash"
+
+    def __init__(self, stack: Stack, cwd: Path):
+        assert isinstance(stack.env, TmuxEnvironment)
+        self.env = stack.env
+        # It takes the directory of the active pane, so it has to be in it, and
+        # `stack.run` types into that pane: it is of no use from here on.
+        command = (
+            f"{stack.exe} dashboard --tab worktrees 2> {self.env.tmp_path}/dash-err"
+        )
+        self.env.tmux(["new-window", "-n", self.WINDOW, "-c", str(cwd), command])
+        self.env.tmux(
+            ["resize-window", "-t", self.WINDOW, "-x", "140", "-y", "40"], check=False
+        )
+
+    def screen(self) -> str:
+        return self.env.capture_pane(self.WINDOW) or ""
+
+    def wait(self, *texts: str) -> str:
+        assert poll_until(
+            lambda: all(text in self.screen() for text in texts), timeout=10
+        ), self.screen()
+        return self.screen()
+
+    def press(self, *keys: str) -> None:
+        for key in keys:
+            self.env.tmux(["send-keys", "-t", self.WINDOW, key])
+
+    def select(self, handle: str) -> None:
+        """Move to the row of `handle`."""
+        self.wait(handle)
+        for _ in range(10):
+            if any(
+                line.startswith("▌") and f" {handle} " in line
+                for line in self.screen().splitlines()
+            ):
+                return
+            before = self.screen()
+            self.press("j")
+            poll_until(lambda before=before: self.screen() != before, timeout=1)
+        raise AssertionError(self.screen())
+
+
+@pytest.fixture
+def open_dashboard(stack: Stack):
+    def open_at(cwd: Path) -> Dashboard:
+        return Dashboard(stack, cwd)
+
+    return open_at
+
+
+class TestStackDashboard:
+    def test_details_name_the_stack(self, stack: Stack, open_dashboard):
+        stack.run("add feat/x -b")
+        stack.run("add solo -b --only")
+        dashboard = open_dashboard(stack.cms)
+
+        dashboard.select("feat-x")
+        dashboard.wait("Stack   cms, portal")
+        dashboard.select("solo")
+        assert poll_until(lambda: "Stack   " not in dashboard.screen())
+
+    def test_remove_takes_the_whole_stack(self, stack: Stack, open_dashboard):
+        stack.run("add feat/x -b")
+        stack.run("add solo -b --only")
+        (stack.portal / ".workmux.yaml").write_text(
+            yaml.dump({"pre_remove": ["echo NOISE; echo NOISE >&2"]})
+        )
+        dashboard = open_dashboard(stack.cms)
+
+        dashboard.select("feat-x")
+        dashboard.press("r")
+        dashboard.wait("Remove stack feat/x?", "cms", "portal", "Branches will be")
+        dashboard.press("y")
+
+        assert poll_until(
+            lambda: not stack.worktree(stack.portal, "feat-x").exists()
+            and not stack.worktree(stack.shop, "feat-x").exists(),
+            timeout=10,
+        )
+        assert poll_until(
+            lambda: "feat/x" not in stack.branches(stack.portal), timeout=5
+        )
+        assert_window_not_exists(stack.env, "wm-feat-x-portal")
+        assert poll_until(lambda: "feat-x" not in dashboard.screen())
+        dashboard.wait("solo")
+        assert "NOISE" not in dashboard.screen()
+        assert (stack.env.tmp_path / "dash-err").read_text() == ""
+
+    def test_uncommitted_changes_of_any_member_need_force(
+        self, stack: Stack, open_dashboard
+    ):
+        stack.run("add feat/x -b")
+        (stack.worktree(stack.portal, "feat-x") / "README.md").write_text("changed")
+        dashboard = open_dashboard(stack.cms)
+
+        dashboard.select("feat-x")
+        dashboard.press("r")
+        dashboard.wait("uncommitted", "force")
+        dashboard.press("y")
+        dashboard.wait("Remove stack")
+        assert stack.worktree(stack.shop, "feat-x").exists()
+
+        dashboard.press("f")
+        dashboard.wait("confirm force")
+        dashboard.press("k")
+        dashboard.wait("Branches will be kept")
+        dashboard.press("y")
+        assert poll_until(
+            lambda: not stack.worktree(stack.portal, "feat-x").exists()
+            and not stack.worktree(stack.shop, "feat-x").exists(),
+            timeout=10,
+        )
+        for repo in (stack.shop, stack.portal):
+            assert "feat/x" in stack.branches(repo)
+
+    def test_changes_made_while_the_dialog_is_open_are_kept(
+        self, stack: Stack, open_dashboard
+    ):
+        stack.run("add feat/x -b")
+        dashboard = open_dashboard(stack.cms)
+        dashboard.select("feat-x")
+        dashboard.press("r")
+        dashboard.wait("Remove stack")
+        (stack.worktree(stack.portal, "feat-x") / "README.md").write_text("changed")
+
+        dashboard.press("y")
+
+        dashboard.wait("portal has uncommitted changes now")
+        assert stack.worktree(stack.shop, "feat-x").exists()
+
+    def test_failed_member_is_named(self, stack: Stack, open_dashboard):
+        stack.run("add feat/x -b")
+        stack.configure(stack.portal, pre_remove=["exit 3"])
+        dashboard = open_dashboard(stack.cms)
+        dashboard.select("feat-x")
+        dashboard.press("r")
+        dashboard.wait("Remove stack")
+
+        dashboard.press("y")
+
+        dashboard.wait("Failed to remove the stack", "portal/feat-x")
+        assert stack.worktree(stack.portal, "feat-x").exists()
+
+    def test_close_and_open_take_every_window(self, stack: Stack, open_dashboard):
+        stack.run("add feat/x -b")
+        # Main's window alone is closed, the selected worktree has none.
+        stack.run("close feat-x --only")
+        dashboard = open_dashboard(stack.cms)
+        dashboard.select("feat-x")
+
+        dashboard.press("c")
+        assert poll_until(
+            lambda: "wm-feat-x-portal" not in stack.env.list_windows(), timeout=10
+        )
+        dashboard.press("c")
+        dashboard.wait("No window of the stack")
+
+        dashboard.press("Enter")
+        for window in ("wm-feat-x", "wm-feat-x-portal"):
+            assert poll_until(
+                lambda window=window: window in stack.env.list_windows(), timeout=10
+            )
+        assert isinstance(stack.env, TmuxEnvironment)
+        out = stack.env.tmux(
+            ["list-panes", "-s", "-F", "#{window_name} #{pane_start_path}"]
+        ).stdout
+        assert "feat-x/packages/cms" in out
+        assert stack.env.get_current_window() == "wm-feat-x"
+
+    def test_add_creates_the_whole_stack(self, stack: Stack, open_dashboard):
+        stack.configure(
+            stack.cms,
+            post_create=[MAIN_HOOK, "echo NOISE; echo NOISE >&2"],
+            stack={"portal": "../../../portal"},
+        )
+        dashboard = open_dashboard(stack.cms)
+        dashboard.wait("main")
+        dashboard.press("a")
+        dashboard.wait("Add Worktree")
+        dashboard.press("feat/x", "Enter")
+
+        for window in ("wm-feat-x", "wm-feat-x-portal"):
+            assert poll_until(
+                lambda window=window: window in stack.env.list_windows(), timeout=15
+            )
+        cms = stack.worktree(stack.shop, "feat-x") / "packages" / "cms"
+        assert "PORT=3900" in (cms / "peer.env").read_text()
+        record = stack.record(stack.portal, "feat-x")
+        assert [member["name"] for member in record["members"]] == ["main", "portal"]
+        dashboard.wait("Created worktree")
+        assert "NOISE" not in dashboard.screen()
+        assert (stack.env.tmp_path / "dash-err").read_text() == ""
+
+    def test_add_reports_what_is_in_the_way(self, stack: Stack, open_dashboard):
+        stack.run("add feat/x -b --only", cwd=stack.portal)
+        dashboard = open_dashboard(stack.cms)
+        dashboard.wait("main")
+        dashboard.press("a")
+        dashboard.wait("Add Worktree")
+        dashboard.press("feat/x", "Enter")
+
+        dashboard.wait("Failed to create worktree", "portal:")
+        assert not stack.worktree(stack.shop, "feat-x").exists()
+
+    def test_add_from_the_root_creates_one_worktree(self, stack: Stack, open_dashboard):
+        stack.configure(stack.shop)
+        dashboard = open_dashboard(stack.shop)
+        dashboard.wait("main")
+        dashboard.press("a")
+        dashboard.wait("Add Worktree")
+        dashboard.press("feat/x", "Enter")
+
+        assert poll_until(lambda: "wm-feat-x" in stack.env.list_windows(), timeout=10)
+        assert not stack.worktree(stack.portal, "feat-x").exists()
+
+    def test_sweep_waits_for_every_member(self, stack: Stack, open_dashboard):
+        stack.run("add feat/x -b")
+        stack.run("add solo -b --only")
+        commit(stack, stack.worktree(stack.portal, "feat-x"), "work")
+        dashboard = open_dashboard(stack.cms)
+        dashboard.wait("feat-x", "solo")
+
+        dashboard.press("R")
+        dashboard.wait("[ ] feat/x", "kept by portal: unmerged commits", "[x] solo")
+        dashboard.press("Space")
+        dashboard.press("Escape")
+
+        stack.git(stack.portal, "merge", "feat/x")
+        dashboard.press("R")
+        screen = dashboard.wait("[x] feat/x (cms, portal)", "[x] solo")
+        assert screen.count("[x]") == 2
+        dashboard.press("Enter")
+
+        for repo in (stack.shop, stack.portal):
+            assert poll_until(
+                lambda repo=repo: not stack.worktree(repo, "feat-x").exists(),
+                timeout=10,
+            )
+        assert poll_until(
+            lambda: not stack.worktree(stack.shop, "solo").exists(), timeout=10
+        )
+
+    def test_sweep_leaves_out_uncommitted_changes(self, stack: Stack, open_dashboard):
+        stack.run("add feat/x -b")
+        (stack.worktree(stack.portal, "feat-x") / "README.md").write_text("changed")
+        dashboard = open_dashboard(stack.cms)
+        dashboard.wait("feat-x")
+
+        dashboard.press("R")
+
+        dashboard.wait("[ ] feat/x", "kept by portal: uncommitted changes")
+
+
 class TestStackSandbox:
     """What a sandboxed agent asks for runs on the host with a frozen config."""
 

@@ -192,7 +192,9 @@ pub fn shell_command_with_env_mode(
     match output {
         ShellOutput::Inherit => {}
         ShellOutput::Silent => {
-            cmd.stdout(Stdio::null()).stderr(Stdio::null());
+            cmd.stdin(Stdio::null())
+                .stdout(Stdio::null())
+                .stderr(Stdio::null());
         }
         ShellOutput::RedirectToStderr => {
             let stderr = std::io::stderr();

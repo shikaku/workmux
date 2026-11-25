@@ -167,6 +167,8 @@ pub struct SetupOptions {
     pub resume_mode: ResumeMode,
     /// Variables for the post-create hooks besides the standard ones.
     pub hook_env: Vec<(String, String)>,
+    /// Keep the output of hooks off the terminal, which a TUI draws on.
+    pub quiet: bool,
 }
 
 impl SetupOptions {
@@ -190,6 +192,7 @@ impl SetupOptions {
             primary_window: true,
             resume_mode: ResumeMode::default(),
             hook_env: Vec::new(),
+            quiet: false,
         }
     }
 
@@ -212,6 +215,7 @@ impl SetupOptions {
             primary_window: true,
             resume_mode: ResumeMode::default(),
             hook_env: Vec::new(),
+            quiet: false,
         }
     }
 
@@ -240,6 +244,7 @@ impl SetupOptions {
             primary_window: true,
             resume_mode: ResumeMode::default(),
             hook_env: Vec::new(),
+            quiet: false,
         }
     }
 
