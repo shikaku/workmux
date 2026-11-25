@@ -27,7 +27,7 @@ Each entry is a member name and the directory of its project. A relative path st
 
 The section only works in a project config, and a member's own `stack` section is not followed.
 
-Only `workmux add` creates stacks. `a` in the dashboard creates one worktree, with the config of the repository's root.
+Only `workmux add` creates stacks. `a` in the dashboard creates one worktree.
 
 ### Two worktrees of one repository
 
