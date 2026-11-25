@@ -1183,3 +1183,43 @@ class TestStackAgents:
             expect_fail=True,
         )
         assert "Timeout waiting for: portal" in result.stderr
+
+
+class TestStackSandbox:
+    """What a sandboxed agent asks for runs on the host with a frozen config."""
+
+    @pytest.fixture
+    def frozen(self, stack: Stack) -> dict[str, str]:
+        stack.run("add feat/x -b")
+        path = stack.env.tmp_path / "frozen.json"
+        config = {
+            "nerdfont": False,
+            "panes": [{"command": "sleep 300"}],
+            "stack": {"portal": "../../../portal"},
+        }
+        path.write_text(json.dumps({"version": 1, "config": config}))
+        path.chmod(0o600)
+        return {"WORKMUX_FROZEN_CONFIG": str(path)}
+
+    def test_close_acts_on_one_worktree(self, stack: Stack, frozen: dict[str, str]):
+        stack.run("close -- feat-x", pre_run_env=frozen)
+
+        assert_window_not_exists(stack.env, "wm-feat-x")
+        assert_window_exists(stack.env, "wm-feat-x-portal")
+
+    def test_merge_acts_on_one_worktree(self, stack: Stack, frozen: dict[str, str]):
+        for repo in (stack.shop, stack.portal):
+            commit(stack, stack.worktree(repo, "feat-x"), f"from-{repo.name}")
+
+        stack.run("merge --no-verify --no-hooks -- feat-x", pre_run_env=frozen)
+
+        assert (stack.shop / "from-shop").exists()
+        assert not stack.worktree(stack.shop, "feat-x").exists()
+        assert not (stack.portal / "from-portal").exists()
+        assert stack.worktree(stack.portal, "feat-x").exists()
+
+    def test_add_creates_one_worktree(self, stack: Stack, frozen: dict[str, str]):
+        stack.run("add other -b", pre_run_env=frozen)
+
+        assert stack.worktree(stack.shop, "other").exists()
+        assert "other" not in stack.branches(stack.portal)
