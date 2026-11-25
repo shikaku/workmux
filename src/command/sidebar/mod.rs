@@ -40,6 +40,7 @@ mod rex_panes;
 mod runtime;
 mod session_state;
 mod snapshot;
+mod stacks;
 mod store;
 mod template;
 mod tmux;

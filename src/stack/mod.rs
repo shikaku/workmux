@@ -16,6 +16,7 @@ pub mod resurrect;
 pub mod rm;
 mod scope;
 pub mod select;
+pub mod sidebar;
 
 pub use config::StackConfig;
 pub use record::{StackMemberRecord, StackRecord};

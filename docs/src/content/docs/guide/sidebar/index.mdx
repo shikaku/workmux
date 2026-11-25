@@ -239,6 +239,31 @@ order, and the choice survives a tmux restart. It also overrides `group_by`
 until you clear it, so run `workmux sidebar group --clear` once you have settled
 on a value in config.
 
+### Stacks
+
+The agents of a [stack](/guide/stacks/) stand together under a header of their
+own, indented, when two or more of its members have agents in the group:
+
+```
+  api                    4
+  add-billing            2
+  ▌ ⚡ api
+  ▌ 💬 portal
+▌ ⚡ fix-auth
+```
+
+The header shows the name of the main worktree's window, and is drawn with the
+`header` template in the color of the agents' names. Under it `{primary}` is the
+name of the member, of the project for the main worktree, which comes first. The
+stack takes the place of its topmost agent.
+
+While grouped by project, a stack is in the group of its main worktree, or of
+its first member with an agent. While grouped by session, every agent stays in
+its session. A flat list has the headers too, and the top bar only the order.
+
+A stack's stale agents stay in place, as one line each, until all its agents in
+the group are stale. Then they fold together.
+
 ### Grouped templates
 
 A header already names the project or session, so the rows under it can leave

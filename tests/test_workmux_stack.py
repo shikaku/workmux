@@ -1728,3 +1728,74 @@ class TestStackSandbox:
 
         assert stack.worktree(stack.shop, "other").exists()
         assert "other" not in stack.branches(stack.portal)
+
+
+AGENT = """
+import subprocess, sys, time
+subprocess.run([sys.argv[1], "set-window-status", "working"])
+time.sleep(300)
+"""
+
+
+class TestStackSidebar:
+    def test_members_stand_under_a_header(self, stack: Stack, tmp_path: Path):
+        env = stack.env
+        assert isinstance(env, TmuxEnvironment)
+        # Unix sidebar sockets must fit macOS sockaddr_un, unlike pytest paths.
+        env.env["TMPDIR"] = "/tmp"
+        env.tmux(["set-environment", "-g", "TMPDIR", "/tmp"])
+        config = env.home_path / ".config/workmux/config.yaml"
+        config.parent.mkdir(parents=True, exist_ok=True)
+        config.write_text(
+            "sidebar:\n  git_status: false\n  sort: window\n  group_by: session\n"
+            "  width: 40\n  templates:\n    grouped:\n      tiles: ['{primary}']\n"
+        )
+        script = tmp_path / "agent.py"
+        script.write_text(AGENT)
+        panes = [{"command": f"exec python3 {script} {stack.exe}"}]
+        stack.configure(stack.cms, panes=panes, stack={"portal": "../../../portal"})
+        stack.configure(stack.portal, panes=panes)
+        stack.run("add feat/x -b")
+        stack.run("add solo -b --only")
+
+        env.env["TMUX"] = f"{env.socket_path},0,0"
+        assert env.runner_pane_id is not None
+        env.env["TMUX_PANE"] = env.runner_pane_id
+
+        def cli(*args: str) -> None:
+            env.run_command([str(stack.exe), "sidebar", *args], cwd=stack.cms)
+
+        def names() -> list[str]:
+            """Label rows, with the icons and the dividers left out."""
+            lines = env.tmux(["capture-pane", "-p", "-t", sidebar]).stdout.splitlines()
+            rows = [line.rstrip() for line in lines if line[:1] not in ("", "─")]
+            return [
+                " " * (len(row) - len(row.lstrip())) + row.split("▌")[-1].split()[-1]
+                if "▌" in row
+                else " ".join(row.split())
+                for row in rows
+                if row.strip()
+            ]
+
+        cli("on")
+        try:
+            windows = env.tmux(
+                ["list-panes", "-t", "test:", "-F", "#{pane_id}"]
+            ).stdout.split()
+            sidebar = next(pane for pane in windows if pane != env.runner_pane_id)
+
+            stack_rows = ["feat-x 2", "  cms", "  portal"]
+            assert poll_until(
+                lambda: names()[:1] == ["test 3"]
+                and any(names()[i : i + 3] == stack_rows for i in (1, 2))
+                and "solo" in names(),
+                timeout=10,
+            ), names()
+
+            # Alone in the group, the main agent has its full name again.
+            env.tmux(["kill-window", "-t", "wm-feat-x-portal"])
+            assert poll_until(
+                lambda: sorted(names()[1:3]) == ["feat-x", "solo"], timeout=10
+            ), names()
+        finally:
+            cli("off")

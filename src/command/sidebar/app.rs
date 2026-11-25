@@ -26,7 +26,8 @@ use crate::ui::theme::ThemePalette;
 
 use super::host::{FocusOutcome, SidebarHost};
 use super::preferences::GroupingOverride;
-use super::snapshot::{SidebarSnapshot, group_label};
+use super::snapshot::SidebarSnapshot;
+use super::stacks::Stacks;
 use super::template::parser::{ParseError, Token, TokenId, parse_line};
 use super::tmux::resize::TmuxResize;
 
@@ -247,6 +248,11 @@ pub enum SidebarRow {
         count: usize,
     },
     Agent(usize),
+    /// Header above the agents of one stack.
+    Stack {
+        label: String,
+        agents: Vec<usize>,
+    },
     /// A labeled rule. Marks where the groups holding no live work begin.
     Rule {
         label: String,
@@ -276,8 +282,10 @@ pub struct SidebarApp {
     /// Manual resize tracking, which only tmux sidebars do.
     resize: Option<TmuxResize>,
     pub agents: Vec<AgentPane>,
-    /// Presentation rows over `agents`. Without grouping this is one `Agent`
-    /// row per agent in order, so row indices equal agent indices.
+    /// The agents that work in a stack.
+    pub stacks: Stacks,
+    /// Presentation rows over `agents`. Without grouping and stacks this is one
+    /// `Agent` row per agent in order, so row indices equal agent indices.
     pub rows: Vec<SidebarRow>,
     /// Grouping the daemon ordered the current agent list with.
     pub group_by: Option<SidebarGroupBy>,
@@ -390,6 +398,7 @@ impl SidebarApp {
             host: SidebarHost::test_tmux(),
             resize: None,
             agents: Vec::new(),
+            stacks: Stacks::default(),
             has_loaded_snapshot: true,
             rows: Vec::new(),
             group_by: None,
@@ -485,6 +494,7 @@ impl SidebarApp {
             host,
             resize,
             agents: Vec::new(),
+            stacks: Stacks::default(),
             has_loaded_snapshot: false,
             rows: Vec::new(),
             group_by: None,
@@ -607,6 +617,7 @@ impl SidebarApp {
         self.expanded_groups = snapshot.expanded_groups.into_iter().collect();
         self.stale_pane_ids = snapshot.stale_pane_ids;
         self.agents = snapshot.agents;
+        self.stacks = snapshot.stacks;
 
         if let Some(view) = window_view {
             self.agents
@@ -884,7 +895,12 @@ impl SidebarApp {
         let group_by = match self.group_by {
             Some(mode) if self.position != SidebarPosition::Top => mode,
             _ => {
-                self.rows = (0..self.agents.len()).map(SidebarRow::Agent).collect();
+                let all = 0..self.agents.len();
+                self.rows = if self.position == SidebarPosition::Top {
+                    all.map(SidebarRow::Agent).collect()
+                } else {
+                    self.agent_rows(all)
+                };
                 self.rebuild_jump_numbers();
                 return;
             }
@@ -893,9 +909,9 @@ impl SidebarApp {
         let labels: Vec<String> = self
             .agents
             .iter()
-            .map(|agent| group_label(agent, group_by))
+            .map(|agent| self.stacks.group_label(agent, group_by))
             .collect();
-        let stale = self.stale_agents();
+        let stale = self.folded_agents();
         let mut rows = Vec::with_capacity(self.agents.len() + labels.len());
         let mut pinned_agents: Vec<usize> = Vec::new();
         // Row a group opens on, and whether it holds only stale agents. The
@@ -928,7 +944,7 @@ impl SidebarApp {
                     expanded,
                 });
                 if expanded {
-                    rows.extend(group.map(SidebarRow::Agent));
+                    rows.extend(self.agent_rows(group));
                 } else {
                     rows.extend(pinned.map(SidebarRow::Agent));
                 }
@@ -937,12 +953,7 @@ impl SidebarApp {
                     label: label.clone(),
                     count,
                 });
-                rows.extend(
-                    group
-                        .clone()
-                        .filter(|idx| !stale[*idx])
-                        .map(SidebarRow::Agent),
-                );
+                rows.extend(self.agent_rows(group.clone().filter(|idx| !stale[*idx])));
                 if folded > 0 {
                     rows.push(SidebarRow::StaleTail {
                         group: label,
@@ -951,7 +962,7 @@ impl SidebarApp {
                     });
                 }
                 if expanded {
-                    rows.extend(group.filter(|idx| stale[*idx]).map(SidebarRow::Agent));
+                    rows.extend(self.agent_rows(group.filter(|idx| stale[*idx])));
                 } else {
                     rows.extend(pinned.map(SidebarRow::Agent));
                 }
@@ -991,7 +1002,7 @@ impl SidebarApp {
     /// Group of the selected agent, so a key can toggle what the mouse can.
     pub fn selected_group(&self) -> Option<String> {
         let agent = self.agents.get(self.selected_agent_idx()?)?;
-        Some(group_label(agent, self.group_by?))
+        Some(self.stacks.group_label(agent, self.group_by?))
     }
 
     /// Expand every group holding stale agents, or collapse them all when any
@@ -1002,13 +1013,13 @@ impl SidebarApp {
             return;
         };
         if self.expanded_groups.is_empty() {
-            let stale = self.stale_agents();
+            let stale = self.folded_agents();
             self.expanded_groups = self
                 .agents
                 .iter()
                 .zip(stale)
                 .filter(|(_, stale)| *stale)
-                .map(|(agent, _)| group_label(agent, group_by))
+                .map(|(agent, _)| self.stacks.group_label(agent, group_by))
                 .collect();
         } else {
             self.expanded_groups.clear();
@@ -1055,13 +1066,29 @@ impl SidebarApp {
             .collect();
     }
 
-    /// Staleness by agent index, or all false when stale agents are shown
-    /// exactly like live ones.
-    fn stale_agents(&self) -> Vec<bool> {
+    /// Whether each agent belongs to its group's stale tail, by agent index.
+    /// All false when stale agents are shown exactly like live ones.
+    fn folded_agents(&self) -> Vec<bool> {
+        let folded = self.stacks.folded(&self.agents, self.group_by, |agent| {
+            self.renders_collapsed(agent)
+        });
         self.agents
             .iter()
-            .map(|agent| self.renders_collapsed(agent))
+            .map(|agent| folded.contains(&agent.pane_id))
             .collect()
+    }
+
+    fn agent_rows(&self, run: impl IntoIterator<Item = usize>) -> Vec<SidebarRow> {
+        self.stacks.rows(&self.agents, run, &self.window_prefix)
+    }
+
+    /// The stack header an agent's row is under, and what the row calls the
+    /// agent there.
+    pub fn stack_of_agent(&self, agent_idx: usize) -> Option<(usize, &str)> {
+        let header = self.rows.iter().position(
+            |row| matches!(row, SidebarRow::Stack { agents, .. } if agents.contains(&agent_idx)),
+        )?;
+        Some((header, self.stacks.member(self.agents.get(agent_idx)?)?))
     }
 
     /// Whether an agent folds, and gives up its extra tile lines while shown.
@@ -2130,6 +2157,7 @@ mod tests {
                 selection_agent("%host-agent", "@host"),
                 selection_agent("%other-agent", "@other"),
             ],
+            stacks: Stacks::default(),
             config_version: 0,
         }
     }
@@ -2369,6 +2397,7 @@ mod grouping_tests {
             interrupted_pane_ids: std::collections::HashSet::new(),
             sleeping_pane_ids: std::collections::HashSet::new(),
             agents,
+            stacks: Stacks::default(),
             config_version: 0,
         }
     }

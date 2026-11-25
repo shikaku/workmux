@@ -138,6 +138,11 @@ impl<'a> RowContext<'a> {
             window,
             agent.window_cmd.as_deref(),
         );
+        let (primary, secondary) = match app.stack_of_agent(idx) {
+            Some((_, member)) if secondary == member => (member.to_string(), String::new()),
+            Some((_, member)) => (member.to_string(), secondary),
+            None => (primary, secondary),
+        };
         let pane_suffix = pane_suffixes[idx].clone();
 
         let is_sleeping = app.sleeping_pane_ids.contains(&agent.pane_id);

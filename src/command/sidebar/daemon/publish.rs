@@ -66,6 +66,7 @@ fn snapshots_equal(left: &SidebarSnapshot, right: &SidebarSnapshot) -> bool {
         collapse_stale: _,
         stale_threshold_secs: _,
         agents: _,
+        stacks: _,
         config_version: _,
     } = left;
 
@@ -87,6 +88,7 @@ fn snapshots_equal(left: &SidebarSnapshot, right: &SidebarSnapshot) -> bool {
         && left.collapse_stale == right.collapse_stale
         && left.stale_threshold_secs == right.stale_threshold_secs
         && left.agents == right.agents
+        && left.stacks == right.stacks
         && left.config_version == right.config_version
 }
 
@@ -251,6 +253,8 @@ pub(super) struct TickInput {
     pub(super) pr_statuses: HashMap<PathBuf, PrPathEntry>,
     pub(super) check_statuses: HashMap<PathBuf, CheckPathEntry>,
     pub(super) sleeping_pane_ids: HashSet<String>,
+    /// The agents that work in a stack.
+    pub(super) stacks: super::super::stacks::Stacks,
 }
 
 /// A state-file write to apply after computing the tick.
@@ -300,6 +304,7 @@ pub(super) fn compute_tick(
         pr_statuses,
         check_statuses,
         sleeping_pane_ids,
+        stacks,
     } = input;
 
     // Phase 1: Inactivity detection
@@ -351,6 +356,7 @@ pub(super) fn compute_tick(
         check_statuses,
         sleeping_pane_ids,
         interrupted_pane_ids: interrupted.clone(),
+        stacks,
     });
 
     // Phase 4: Determine runtime write side effect
@@ -432,6 +438,7 @@ mod tests {
             interrupted_pane_ids: HashSet::new(),
             sleeping_pane_ids: HashSet::new(),
             agents: Vec::new(),
+            stacks: Default::default(),
             config_version: 0,
         }
     }
@@ -782,6 +789,7 @@ mod tests {
                     pr_statuses: HashMap::new(),
                     check_statuses: HashMap::new(),
                     sleeping_pane_ids: HashSet::new(),
+                    stacks: Default::default(),
                 },
                 tracker,
                 last,
