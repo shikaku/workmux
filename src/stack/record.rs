@@ -90,8 +90,28 @@ impl StackRecord {
                 .all(|member| member.worktree.ancestors().nth(2).is_some_and(Path::exists))
     }
 
+    /// The handle of the main worktree, or that of `member` without one.
+    pub(super) fn main_handle<'a>(&'a self, member: &'a StackMemberRecord) -> &'a str {
+        self.members
+            .iter()
+            .find(|member| member.is_main())
+            .map_or(member.handle.as_str(), |main| main.handle.as_str())
+    }
+
     /// Write the state file, then point the worktrees at it.
     pub fn save(&self) -> Result<()> {
+        self.store()?;
+        for member in &self.members {
+            git::set_worktree_meta_in(&member.handle, META_KEY, &self.id, Some(&member.worktree))?;
+        }
+        if let Some(dir) = state_path(&self.id)?.parent() {
+            prune(dir);
+        }
+        Ok(())
+    }
+
+    /// Write the state file of a stack whose worktrees point at it.
+    pub(super) fn store(&self) -> Result<()> {
         let path = state_path(&self.id)?;
         let dir = path.parent().context("Stack state has no directory")?;
         std::fs::create_dir_all(dir)
@@ -101,10 +121,6 @@ impl StackRecord {
         serde_json::to_writer_pretty(&mut file, self)?;
         file.persist(&path)
             .with_context(|| format!("Failed to write '{}'", path.display()))?;
-        for member in &self.members {
-            git::set_worktree_meta_in(&member.handle, META_KEY, &self.id, Some(&member.worktree))?;
-        }
-        prune(dir);
         Ok(())
     }
 
