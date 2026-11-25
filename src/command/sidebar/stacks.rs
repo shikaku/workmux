@@ -14,8 +14,9 @@ use crate::stack::sidebar::Index;
 
 use super::app::SidebarRow;
 
-/// Indent of the rows under a stack's header.
-pub(super) const INDENT: &str = "  ";
+/// Indent of the rows under a stack's header, which puts their icons below the
+/// header's label.
+pub(super) const INDENT: &str = "   ";
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 struct Seat {
