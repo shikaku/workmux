@@ -27,6 +27,8 @@ Each entry is a member name and the directory of its project. A relative path st
 
 The section only works in a project config, and a member's own `stack` section is not followed.
 
+Only `workmux add` creates stacks. `a` in the dashboard creates one worktree, with the config of the repository's root.
+
 ### Two worktrees of one repository
 
 Git checks a branch out in one worktree only. A member from the same repository as another one needs a suffix for its branch:
