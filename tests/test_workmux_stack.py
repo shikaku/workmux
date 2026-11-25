@@ -1,6 +1,7 @@
 """Integration tests for stacks: worktrees of several repositories as one feature."""
 
 import json
+import re
 import subprocess
 from dataclasses import dataclass
 from pathlib import Path
@@ -1765,37 +1766,24 @@ class TestStackSidebar:
         def cli(*args: str) -> None:
             env.run_command([str(stack.exe), "sidebar", *args], cwd=stack.cms)
 
-        def names() -> list[str]:
-            """Label rows, with the icons and the dividers left out."""
-            lines = env.tmux(["capture-pane", "-p", "-t", sidebar]).stdout.splitlines()
-            rows = [line.rstrip() for line in lines if line[:1] not in ("", "─")]
-            return [
-                " " * (len(row) - len(row.lstrip())) + row.split("▌")[-1].split()[-1]
-                if "▌" in row
-                else " ".join(row.split())
-                for row in rows
-                if row.strip()
-            ]
+        def shows(pattern: str) -> bool:
+            screen = env.tmux(["capture-pane", "-p", "-t", sidebar]).stdout
+            return re.search(pattern, screen, re.MULTILINE) is not None
 
         cli("on")
         try:
-            windows = env.tmux(
+            panes_shown = env.tmux(
                 ["list-panes", "-t", "test:", "-F", "#{pane_id}"]
             ).stdout.split()
-            sidebar = next(pane for pane in windows if pane != env.runner_pane_id)
+            sidebar = next(pane for pane in panes_shown if pane != env.runner_pane_id)
 
-            stack_rows = ["feat-x 2", "  cms", "  portal"]
-            assert poll_until(
-                lambda: names()[:1] == ["test 3"]
-                and any(names()[i : i + 3] == stack_rows for i in (1, 2))
-                and "solo" in names(),
-                timeout=10,
-            ), names()
+            tile = r"^▌ \S+ +feat-x +2 *\n▌    \S.* cms *\n▌    \S.* portal *\n"
+            assert poll_until(lambda: shows(tile), timeout=10)
+            assert shows(r"^▌ \S.* solo *$")
 
             # Alone in the group, the main agent has its full name again.
             env.tmux(["kill-window", "-t", "wm-feat-x-portal"])
-            assert poll_until(
-                lambda: sorted(names()[1:3]) == ["feat-x", "solo"], timeout=10
-            ), names()
+            assert poll_until(lambda: shows(r"^▌ \S.* feat-x *$"), timeout=10)
+            assert not shows("cms")
         finally:
             cli("off")

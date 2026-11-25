@@ -171,6 +171,9 @@ pane:
   framed={false}
 />
 
+A tile's template line with nothing to show takes no row, so a tile grows
+when its agent gets a title.
+
 Tiles show a muted `↓ N more` footer when agents remain below the visible area.
 The count includes only hidden agents, not agents above the viewport. The footer
 is not selectable and disappears when the final agent is visible. On very short
@@ -241,19 +244,21 @@ on a value in config.
 
 ### Stacks
 
-The agents of a [stack](/guide/stacks/) stand together under a header of their
-own, indented, when two or more of its members have agents in the group:
+The agents of a [stack](/guide/stacks/) make one tile with a header of its own
+when two or more of its members have agents in the group:
 
 ```
   api                    4
-  add-billing            2
-  ▌ ⚡ api
-  ▌ 💬 portal
+▌ ≡  add-billing         2
+▌    ⚡ api
+▌    💬 portal
+────────────────────────
 ▌ ⚡ fix-auth
 ```
 
 The header shows the name of the main worktree's window, and is drawn with the
-`header` template in the color of the agents' names. Under it `{primary}` is the
+`header` template in the color of the agents' names. Its stripe has the color of
+the most urgent member: waiting, done, then working. Under it `{primary}` is the
 name of the member, of the project for the main worktree, which comes first. The
 stack takes the place of its topmost agent.
 

@@ -1070,25 +1070,74 @@ fn header_line(app: &SidebarApp, label: &str, count: usize, width: usize) -> Lin
 /// a collapsed group, which gives its first two columns to the chevron.
 const GROUP_LABEL_INDENT: &str = "  ";
 
-/// Header line of a stack. Without the band, the color and the bold of a
-/// group's, so that it does not read as the start of another group.
+/// Header line of a stack, with an icon where an agent has its status.
+/// Without the band, the color and the bold of a group's, so that it does not
+/// read as the start of another group.
 fn stack_line(app: &SidebarApp, label: &str, agents: &[usize], width: usize) -> Line<'static> {
     let members = agents.iter().filter_map(|idx| app.agents.get(*idx));
-    let mut spans = vec![Span::raw(GROUP_LABEL_INDENT)];
-    spans.extend(header_spans(
+    let icon = if crate::nerdfont::is_enabled() {
+        "\u{f0328}  " // nf-md-layers
+    } else {
+        "≡  "
+    };
+    let mut spans = header_spans(
         app,
         label,
         agents.len(),
         || status_counts(app, members),
-        width.saturating_sub(display_width(GROUP_LABEL_INDENT)),
-    ));
+        width.saturating_sub(display_width(icon)),
+    );
     for span in &mut spans {
         if span.style.fg == Some(app.palette.header) {
             span.style = span.style.fg(app.palette.text);
         }
         span.style = span.style.remove_modifier(Modifier::BOLD);
     }
+    spans.insert(
+        0,
+        Span::styled(icon, Style::default().fg(app.palette.dimmed)),
+    );
     Line::from(spans)
+}
+
+/// A stack's header opens the tile its members continue. The stripe has
+/// the color of the most urgent of them.
+fn stack_tile_line(
+    app: &SidebarApp,
+    label: &str,
+    agents: &[usize],
+    setup: &SidebarListSetup,
+    width: usize,
+) -> Line<'static> {
+    let urgency = |ctx: &RowContext| match ctx.sidebar_status {
+        _ if ctx.is_stale => 5,
+        SidebarStatus::Reported(Some(AgentStatus::Waiting)) => 0,
+        SidebarStatus::Reported(Some(AgentStatus::Done)) => 1,
+        SidebarStatus::Reported(Some(AgentStatus::Working)) => 2,
+        SidebarStatus::Quiet => 3,
+        SidebarStatus::Reported(None) => 4,
+    };
+    let stripe = agents
+        .iter()
+        .filter_map(|idx| Some((*idx, app.agents.get(*idx)?)))
+        .map(|(idx, agent)| {
+            RowContext::build(app, agent, idx, &setup.pane_suffixes, setup.now_secs, None)
+        })
+        .min_by_key(urgency)
+        .map_or(app.palette.dimmed, |ctx| stripe_color(app, &ctx));
+    let mut line = stack_line(app, label, agents, width.saturating_sub(3));
+    line.spans
+        .insert(0, Span::styled("▌ ", Style::default().fg(stripe)));
+    line
+}
+
+/// Stripe color of an agent's tile; stale forces dimmed.
+fn stripe_color(app: &SidebarApp, ctx: &RowContext) -> Color {
+    if ctx.is_stale {
+        app.palette.dimmed
+    } else {
+        ctx.status_color
+    }
 }
 
 /// The header template solved for one group, without the band or the indent.
@@ -1142,8 +1191,8 @@ fn status_counts<'a>(
     app: &SidebarApp,
     members: impl Iterator<Item = &'a AgentPane>,
 ) -> Vec<GroupStatusCount> {
-    // An agent with no status and no staleness has no icon of its own, so it
-    // is left out rather than tallied behind a blank.
+    // An agent with no status and no staleness has nothing to tell, so it is
+    // left out.
     let mut counts: Vec<usize> = vec![0; 5];
     for agent in members {
         let bucket = if app.stale_pane_ids.contains(&agent.pane_id) {
@@ -1544,7 +1593,7 @@ fn render_tile_list(f: &mut Frame, app: &mut SidebarApp, area: Rect) {
                     if row_idx > 0 && matches!(app.rows[row_idx - 1], SidebarRow::Agent(_)) {
                         lines.push(tile_divider(app, sep_width));
                     }
-                    lines.push(stack_line(app, label, agents, sep_width.saturating_sub(1)));
+                    lines.push(stack_tile_line(app, label, agents, &setup, sep_width));
                     return ListItem::new(lines);
                 }
                 SidebarRow::Rule { label } => {
@@ -1611,13 +1660,8 @@ fn render_tile_list(f: &mut Frame, app: &mut SidebarApp, area: Rect) {
                 setup.selected_idx,
             );
 
-            // Stripe color on all lines; stale forces dimmed
-            let stripe_color = if ctx.is_stale {
-                app.palette.dimmed
-            } else {
-                ctx.status_color
-            };
-            let stripe_style = Style::default().fg(stripe_color);
+            // Stripe color on all lines
+            let stripe_style = Style::default().fg(stripe_color(app, &ctx));
 
             let bg = if ctx.is_selected {
                 Some(app.palette.highlight_row_bg)
@@ -1672,10 +1716,15 @@ fn render_tile_list(f: &mut Frame, app: &mut SidebarApp, area: Rect) {
                 if collapsed && visible_lines == 1 {
                     break;
                 }
+                let body_spans = render_line(&ctx, template, body_width);
+                // A line with nothing to show takes no row.
+                if line_idx > 0 && body_spans.iter().all(|span| span.content.trim().is_empty()) {
+                    continue;
+                }
                 visible_lines += 1;
 
                 let mut line_spans: Vec<Span> =
-                    vec![Span::raw(indent), Span::styled("▌ ", stripe_bg_style)];
+                    vec![Span::styled("▌ ", stripe_bg_style), Span::raw(indent)];
 
                 // Chrome: icon column (status icon on line 1, blank on lines 2+)
                 if line_idx == 0 {
@@ -1691,7 +1740,6 @@ fn render_tile_list(f: &mut Frame, app: &mut SidebarApp, area: Rect) {
                 line_spans.push(Span::raw(" "));
 
                 // Body: template rendering
-                let body_spans = render_line(&ctx, template, body_width);
                 line_spans.extend(body_spans);
 
                 // Right margin: 1 blank column so content doesn't touch the edge.
@@ -1713,8 +1761,8 @@ fn render_tile_list(f: &mut Frame, app: &mut SidebarApp, area: Rect) {
             // If all lines were empty, render at least one blank line so the tile doesn't collapse
             if visible_lines == 0 {
                 lines.push(Line::from(vec![
-                    Span::raw(indent),
                     Span::styled("▌ ", stripe_bg_style),
+                    Span::raw(indent),
                     Span::raw("  "),
                     Span::raw(" "),
                     Span::raw(" ".repeat(body_width)),
@@ -1772,7 +1820,7 @@ fn render_tile_list(f: &mut Frame, app: &mut SidebarApp, area: Rect) {
                 app, label, *count, *expanded, false, sep_width,
             )],
             Some(SidebarRow::Stack { label, agents }) => {
-                vec![stack_line(app, label, agents, sep_width.saturating_sub(1))]
+                vec![stack_tile_line(app, label, agents, &setup, sep_width)]
             }
             _ => Vec::new(),
         })
@@ -2054,7 +2102,11 @@ mod tests {
     fn tile_app() -> SidebarApp {
         let mut app = tile_fixture();
         app.layout_mode = SidebarLayoutMode::Tiles;
-        app.templates.tiles = ["{primary}", "{secondary}", "{pane_title}"]
+        // A line with nothing to show would take no row.
+        for agent in &mut app.agents {
+            agent.pane_title = Some("Task".to_string());
+        }
+        app.templates.tiles = ["{primary}", "{worktree}", "{pane_title}"]
             .into_iter()
             .map(|line| super::super::template::parser::parse_line(line).unwrap())
             .collect();
@@ -2375,18 +2427,20 @@ mod tests {
         assert!(lines[0].starts_with("  api ") && lines[0].ends_with(" 3"));
         assert!(lines[1].starts_with("▌ "), "{lines:?}");
         assert!(lines[3].starts_with('─'));
-        assert!(lines[4].starts_with("  feat-tax ") && lines[4].ends_with(" 2"));
-        assert_eq!(lines[4].len(), lines[0].len(), "the counts line up");
-        assert!(lines[5].starts_with("  ▌ ") && lines[5].ends_with("cms"));
-        // No divider inside the stack, one after it.
-        assert!(lines[7].starts_with("  ▌ ") && lines[7].ends_with("portal"));
+        // One tile: the stripe runs from the header to the last member, and no
+        // divider splits it.
+        assert!(lines[4].starts_with("▌ ≡  feat-tax ") && lines[4].ends_with(" 2"));
+        assert_eq!(display_width(&lines[4]), display_width(&lines[0]));
+        assert!(lines[5].starts_with("▌    ") && lines[5].ends_with("cms"));
+        assert_eq!(lines[6], "▌       Task");
+        assert!(lines[7].starts_with("▌    ") && lines[7].ends_with("portal"));
         assert!(lines[9].starts_with('─'));
 
         let mut app = stack_app(SidebarLayoutMode::Compact);
         let lines = rendered(&mut app, 30, 8);
         assert!(lines[1].contains("auth-refresh"));
-        assert!(lines[2].trim().starts_with("feat-tax ") && lines[2].ends_with(" 2"));
-        assert_eq!(lines[2].len(), lines[0].len(), "the counts line up");
+        assert!(lines[2].trim().starts_with("≡  feat-tax ") && lines[2].ends_with(" 2"));
+        assert_eq!(display_width(&lines[2]), display_width(&lines[0]));
         assert!(lines[3].starts_with("  ") && lines[3].contains("cms"));
         assert!(lines[4].contains("portal"));
         assert!(lines[5].contains("mobile"));
@@ -2399,10 +2453,52 @@ mod tests {
         terminal.draw(|f| render_sidebar(f, &mut app)).unwrap();
         let buffer = terminal.backend().buffer();
         assert_eq!(buffer[(2, 0)].fg, app.palette.header);
-        assert_eq!(buffer[(2, 4)].fg, app.palette.text);
+        assert_eq!(buffer[(5, 4)].fg, app.palette.text);
         assert!(buffer[(2, 0)].modifier.contains(Modifier::BOLD));
-        assert!(!buffer[(2, 4)].modifier.contains(Modifier::BOLD));
-        assert_ne!(buffer[(2, 4)].bg, group_band_bg(&app.palette));
+        assert!(!buffer[(5, 4)].modifier.contains(Modifier::BOLD));
+        assert_ne!(buffer[(5, 4)].bg, group_band_bg(&app.palette));
+    }
+
+    #[test]
+    fn the_stripe_of_a_stack_header_shows_its_most_urgent_member() {
+        // The fixture's members are waiting and done.
+        let stripe = |statuses: [Option<AgentStatus>; 2]| {
+            let mut app = stack_app(SidebarLayoutMode::Tiles);
+            app.agents[1].status = statuses[0];
+            app.agents[2].status = statuses[1];
+            app.rebuild_rows();
+            let mut terminal = Terminal::new(TestBackend::new(30, 14)).unwrap();
+            terminal.draw(|f| render_sidebar(f, &mut app)).unwrap();
+            let buffer = terminal.backend().buffer();
+            [4, 5, 7].map(|y| buffer[(0, y)].fg)
+        };
+        let (waiting, done, working) = (
+            Some(AgentStatus::Waiting),
+            Some(AgentStatus::Done),
+            Some(AgentStatus::Working),
+        );
+        for (statuses, urgent) in [
+            ([working, waiting], 2),
+            ([done, working], 1),
+            ([None, working], 2),
+        ] {
+            let colors = stripe(statuses);
+            assert_eq!(colors[0], colors[urgent], "{statuses:?}");
+            assert_ne!(colors[1], colors[2], "{statuses:?}");
+        }
+    }
+
+    #[test]
+    fn a_tile_line_with_nothing_to_show_takes_no_row() {
+        let mut app = grouped_tile_app();
+        app.agents[0].pane_title = None;
+        app.agents[0].status = None;
+        let lines = rendered(&mut app, 30, 14);
+        // The name, with no icon for the missing status, and the worktree.
+        assert_eq!(lines[1], "▌    auth-refresh");
+        assert!(lines[3].starts_with('─'), "{lines:?}");
+        assert!(lines[6].ends_with("Task"), "{lines:?}");
+        assert!(lines[7].starts_with('─'), "{lines:?}");
     }
 
     #[test]
@@ -2418,10 +2514,7 @@ mod tests {
             };
             let lines = rendered(&mut app, 30, height);
             assert!(lines[0].trim().starts_with("api"), "{mode:?}: {lines:?}");
-            assert!(
-                lines[1].trim().starts_with("feat-tax"),
-                "{mode:?}: {lines:?}"
-            );
+            assert!(lines[1].contains("feat-tax"), "{mode:?}: {lines:?}");
             assert!(lines[2].contains("portal"), "{mode:?}: {lines:?}");
             // The pins are not rows: a click on them reaches no agent.
             assert_eq!(app.hit_test(3, 0), None, "{mode:?}");
@@ -2452,7 +2545,7 @@ mod tests {
         app.expanded_groups.insert("api".to_string());
         app.rebuild_rows();
         let lines = rendered(&mut app, 30, 14);
-        assert!(lines[5].starts_with("  feat-tax"), "{lines:?}");
+        assert!(lines[5].contains("feat-tax"), "{lines:?}");
         assert!(lines[6].ends_with("cms") && lines[7].ends_with("portal"));
     }
 
