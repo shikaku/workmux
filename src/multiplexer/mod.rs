@@ -576,13 +576,13 @@ pub trait Multiplexer: Send + Sync {
     /// Send keys to an agent pane, with agent-specific input handling.
     fn send_keys_to_agent(&self, pane_id: &str, command: &str, agent: Option<&str>) -> Result<()> {
         let profile = agent::resolve_profile(agent);
-        if profile.needs_bang_delay() && command.starts_with('!') {
+        if profile.uses_bracketed_paste_for_input() {
+            self.paste_and_submit(pane_id, command)
+        } else if profile.needs_bang_delay() && command.starts_with('!') {
             self.send_text_fragment(pane_id, "!")?;
             thread::sleep(Duration::from_millis(50));
             self.send_text_fragment(pane_id, &command[1..])?;
             self.send_enter(pane_id)
-        } else if profile.uses_bracketed_paste_for_input() {
-            self.paste_and_submit(pane_id, command)
         } else {
             self.send_keys(pane_id, command)
         }
