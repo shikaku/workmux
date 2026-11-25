@@ -575,14 +575,6 @@ class TestStackRemove:
         assert stack.worktree(stack.shop, "feat-x").exists()
         assert_window_exists(stack.env, "wm-feat-x")
 
-    def test_rename_is_refused(self, stack: Stack):
-        stack.run("add feat/x -b")
-
-        result = stack.run("rename feat-x feat-y", cwd=stack.portal, expect_fail=True)
-
-        assert "part of a stack" in result.stderr
-        assert_window_exists(stack.env, "wm-feat-x")
-
     def test_next_add_forgets_removed_stacks(self, stack: Stack):
         stack.run("add one -b")
         stack.run("rm one")
@@ -825,6 +817,185 @@ class TestStackOpenClose:
         assert "--continue" not in (portal / "args-seen").read_text()
         assert "for-main" not in (portal / "args-seen").read_text()
         assert "no conversation to continue" in result.stdout
+
+
+class TestStackRename:
+    def assert_named(self, stack: Stack, handle: str, old: str) -> None:
+        for repo in (stack.shop, stack.portal):
+            assert stack.worktree(repo, handle).exists()
+            assert not stack.worktree(repo, old).exists()
+            record = stack.record(repo, handle)
+            assert [member["handle"] for member in record["members"]] == [handle] * 2
+        dirs = [Path(member["dir"]).resolve() for member in record["members"]]
+        assert dirs == [
+            (stack.worktree(stack.shop, handle) / "packages" / "cms").resolve(),
+            stack.worktree(stack.portal, handle).resolve(),
+        ]
+        assert_window_exists(stack.env, f"wm-{handle}")
+        assert_window_exists(stack.env, f"wm-{handle}-portal")
+        assert_window_not_exists(stack.env, f"wm-{old}")
+        assert_window_not_exists(stack.env, f"wm-{old}-portal")
+
+    @pytest.mark.parametrize("repo", ["cms", "portal"])
+    def test_renames_every_worktree_from_any_of_them(self, stack: Stack, repo: str):
+        stack.run("add feat/x -b")
+
+        result = stack.run("rename feat-x feat-y", cwd=getattr(stack, repo))
+
+        assert "stack member 'portal'" in result.stdout
+        self.assert_named(stack, "feat-y", "feat-x")
+        assert "feat/x" in stack.branches(stack.portal)
+        stack.run("rm feat-y")
+        stack.assert_nothing_created("feat/x")
+        assert_window_not_exists(stack.env, "wm-feat-y-portal")
+
+    def test_branch_renames_every_branch(self, stack: Stack):
+        stack.run("add feat/x -b")
+
+        stack.run("rename feat-x feat-y --branch")
+
+        self.assert_named(stack, "feat-y", "feat-x")
+        stack.assert_gone("feat/x")
+        for repo in (stack.shop, stack.portal):
+            assert "feat-y" in stack.branches(repo)
+        record = stack.record(stack.portal, "feat-y")
+        assert record["feature"] == "feat-y"
+        assert {member["branch"] for member in record["members"]} == {"feat-y"}
+
+    def test_suffix_stays(self, stack: Stack):
+        stack.configure(
+            stack.cms,
+            stack={
+                "portal": "../../../portal",
+                "ui": {"path": "../ui", "suffix": "-ui"},
+            },
+        )
+        stack.run("add feat/x -b")
+
+        # Named by one member, `feat-y` is what the main worktree is called.
+        stack.run("rename feat-x-ui feat-y -b")
+        stack.run("rename feat-y feat-z -b")
+
+        assert stack.worktree(stack.shop, "feat-z").exists()
+        assert stack.worktree(stack.shop, "feat-z-ui").exists()
+        assert {"feat-z", "feat-z-ui"} <= stack.branches(stack.shop)
+        for window in ("wm-feat-z", "wm-feat-z-ui", "wm-feat-z-portal"):
+            assert_window_exists(stack.env, window)
+
+    def test_failure_takes_back_what_was_renamed(self, stack: Stack):
+        stack.run("add feat/x -b")
+        portal = stack.worktree(stack.portal, "feat-x")
+        stack.git(stack.portal, "worktree", "lock", str(portal))
+        before = stack.record(stack.shop, "feat-x")
+
+        result = stack.run("rename feat-x feat-y -b", expect_fail=True)
+
+        assert "The stack was not renamed" in result.stderr
+        assert stack.record(stack.portal, "feat-x") == before
+        assert stack.worktree(stack.shop, "feat-x").exists()
+        assert not stack.worktree(stack.shop, "feat-y").exists()
+        assert "feat/x" in stack.branches(stack.shop)
+        assert "feat-y" not in stack.branches(stack.shop)
+        assert_window_exists(stack.env, "wm-feat-x")
+        assert_window_exists(stack.env, "wm-feat-x-portal")
+        meta = stack.git(stack.shop, "config", "--get-regexp", "^workmux\\.worktree")
+        assert "feat-y" not in meta
+
+        stack.git(stack.portal, "worktree", "unlock", str(portal))
+        stack.run("rename feat-x feat-y")
+        self.assert_named(stack, "feat-y", "feat-x")
+
+    def test_reports_every_collision_and_renames_nothing(self, stack: Stack):
+        stack.run("add feat/x -b")
+        stack.worktree(stack.portal, "feat-y").mkdir()
+        stack.worktree(stack.shop, "feat-y").mkdir()
+
+        result = stack.run("rename feat-x feat-y", expect_fail=True)
+
+        assert "nothing was renamed" in result.stderr
+        assert "main: " in result.stderr and "portal: " in result.stderr
+        assert (stack.worktree(stack.shop, "feat-x") / ".git").exists()
+        assert_window_exists(stack.env, "wm-feat-x")
+
+    def test_same_name_is_refused(self, stack: Stack):
+        stack.run("add feat/x -b")
+
+        result = stack.run("rename feat-x feat-x", expect_fail=True)
+
+        assert "Nothing to rename" in result.stderr
+
+    def test_windows_of_another_session(self, stack: Stack):
+        assert isinstance(stack.env, TmuxEnvironment)
+        stack.run("add feat/x -b --parent-session feature")
+
+        stack.run("rename feat-x feat-y")
+
+        windows = stack.env.list_windows_in_session("feature")
+        assert set(windows) == {"wm-feat-y", "wm-feat-y-portal"}
+        stack.run("close feat-y")
+        stack.run("open feat-y")
+        windows = stack.env.list_windows_in_session("feature")
+        assert set(windows) == {"wm-feat-y", "wm-feat-y-portal"}
+
+    def test_session_mode(self, stack: Stack):
+        stack.run("add feat/x -b --session")
+
+        stack.run("rename feat-x feat-y")
+
+        sessions = set(stack.env.list_sessions())
+        assert {"wm-feat-y", "wm-feat-y-portal"} <= sessions
+        assert not {"wm-feat-x", "wm-feat-x-portal"} & sessions
+
+    def test_closed_windows_open_under_the_new_name(self, stack: Stack):
+        stack.run("add feat/x -b")
+        stack.run("close feat-x")
+
+        stack.run("rename feat-x feat-y")
+        stack.run("open feat-y")
+
+        self.assert_named(stack, "feat-y", "feat-x")
+
+    def test_window_with_a_name_of_its_own_keeps_it(self, stack: Stack):
+        stack.run("add feat/x -b --target-name special")
+
+        stack.run("rename feat-x feat-y")
+
+        assert_window_exists(stack.env, "wm-special")
+        assert_window_exists(stack.env, "wm-feat-y-portal")
+
+    def test_stack_without_its_main_worktree(self, stack: Stack):
+        stack.run("add feat/x -b")
+        stack.run("rm feat-x --only")
+
+        stack.run("rename feat-x feat-y", cwd=stack.portal)
+        stack.run("rename feat-y feat-z", cwd=stack.portal)
+
+        assert stack.worktree(stack.portal, "feat-z").exists()
+        assert_window_exists(stack.env, "wm-feat-z-portal")
+
+    def test_agents_are_still_reached(self, agents: Stack, tmp_path: Path):
+        ready, submitted, raw = (tmp_path / n for n in ("ready", "submitted", "raw"))
+        simulator = tmp_path / "simulator.py"
+        simulator.write_text(CODEX_SIMULATOR)
+        agents.env.send_keys(
+            "wm-feat-x-portal",
+            f"exec python3 {simulator} {agents.exe} {ready} {submitted} {raw}",
+        )
+        assert poll_until(ready.exists)
+
+        agents.run("rename feat-x feat-y")
+
+        workdirs = [
+            json.loads(path.read_text())["workdir"]
+            for path in list_agent_state_files(agents.env)
+        ]
+        assert workdirs
+        assert not any("feat-x" in workdir for workdir in workdirs)
+        agents.run(
+            "stack send portal 'iodine day'", cwd=agents.worktree(agents.shop, "feat-y")
+        )
+        assert poll_until(submitted.exists)
+        assert submitted.read_text() == "iodine day"
 
 
 class TestStackMerge:

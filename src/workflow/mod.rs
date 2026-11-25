@@ -13,7 +13,7 @@ mod open;
 pub mod pr;
 pub mod prompt_loader;
 mod remove;
-mod rename;
+pub(crate) mod rename;
 pub mod resurrect;
 mod setup;
 pub mod types;

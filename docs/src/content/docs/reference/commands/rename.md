@@ -11,7 +11,7 @@ git branch.
 workmux rename [old-name] <new-name> [--branch]
 ```
 
-A worktree of a [stack](/guide/stacks/) cannot be renamed.
+In a [stack](/guide/stacks/#renaming), all worktrees are renamed.
 
 ## Arguments
 
@@ -51,5 +51,6 @@ workmux rename feature-old feature-new --branch
 - The main worktree cannot be renamed.
 - Rename is non-destructive: uncommitted changes and untracked files survive.
 - Submodules are not handled specially; `git worktree move` will error out if the worktree contains submodules.
+- Programs keep the path they were started in. Restart agents and servers: a running Claude Code no longer finds its directory and goes on in the home directory, and its conversation is not found under the new path.
 - Any shell already running inside the old directory will have a stale `$PWD` after the rename. Run `cd` (or `cd <new-path>`) to refresh.
 - Collisions are rejected up front: if the new path, tmux target, or branch already exists, the command aborts before making any changes.

@@ -10,6 +10,7 @@ mod config;
 pub mod merge;
 pub mod open;
 mod record;
+pub mod rename;
 pub mod rm;
 mod scope;
 pub mod select;

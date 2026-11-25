@@ -15,13 +15,8 @@ pub fn run(names: Vec<String>, rename_branch: bool) -> Result<()> {
         _ => return Err(anyhow!("Expected 1 or 2 positional arguments")),
     };
 
-    // Windows are found by handle, and a member's handle is the name of the
-    // main worktree's window.
-    if crate::stack::find(&old_name, &std::env::current_dir()?)?.is_some() {
-        return Err(anyhow!(
-            "'{}' is part of a stack, whose worktrees cannot be renamed",
-            old_name
-        ));
+    if let Some((record, _)) = crate::stack::find(&old_name, &std::env::current_dir()?)? {
+        return crate::stack::rename::run(record, &new_name, rename_branch);
     }
 
     let config = config::Config::load(None)?;

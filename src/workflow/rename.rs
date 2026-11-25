@@ -251,13 +251,13 @@ pub fn rename(
 }
 
 /// Build a regex that matches `base` or `base-<digits>`.
-fn duplicate_name_regex(base: &str) -> Regex {
+pub(crate) fn duplicate_name_regex(base: &str) -> Regex {
     let pattern = format!(r"^{}(-\d+)?$", regex::escape(base));
     Regex::new(&pattern).expect("static regex pattern")
 }
 
 /// Rename a window name that may carry a numeric `-N` duplicate suffix.
-fn remap_duplicate_name(name: &str, old_base: &str, new_base: &str) -> String {
+pub(crate) fn remap_duplicate_name(name: &str, old_base: &str, new_base: &str) -> String {
     if name == old_base {
         return new_base.to_string();
     }

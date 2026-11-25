@@ -166,11 +166,7 @@ pub(super) fn open_member(
     prompt_file_only: bool,
     agent: Option<&str>,
 ) -> Result<CreateResult> {
-    let main_handle = record
-        .members
-        .iter()
-        .find(|member| member.is_main())
-        .map_or(member.handle.as_str(), |main| main.handle.as_str());
+    let main_handle = record.main_handle(member);
     // A member that was never opened has no name of its own, and its handle is
     // what the main worktree's window is called.
     for (mode, name) in [

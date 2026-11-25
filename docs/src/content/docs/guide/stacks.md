@@ -134,4 +134,10 @@ Everything is checked first. Uncommitted changes in any worktree keep all of the
 - `rm --all` removes stacks whole, with their worktrees in other repositories. A stack with something to lose is skipped.
 - `rm --gone` removes a stack when the upstream branches of all members that had one are gone, and the other members have nothing unmerged. It says what keeps a stack of which only some branches are gone.
 
-A worktree of a stack cannot be renamed. A sandboxed agent's `merge` and `close` act on its own worktree alone.
+### Renaming
+
+`workmux rename` renames the directories and the windows of all worktrees, with `--branch` the branches too. The new name is that of the main worktree: the others keep their suffixes, and their windows are called `<new name>-<member>`. A window opened with a name of its own keeps it.
+
+Everything is checked first. When a worktree cannot be renamed after all, the others get their old names back. Agents and servers that are running have to be restarted: they keep the old path.
+
+A sandboxed agent's `merge` and `close` act on its own worktree alone.
