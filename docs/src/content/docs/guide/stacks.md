@@ -121,6 +121,8 @@ The flags and exit codes are those of `send`, `wait` and `capture`. Outside the 
 
 `--run-hooks` goes in the order of `add`: the members' hooks, the main worktree's hooks with `WM_STACK_DIR_<NAME>`, then the windows. Worktrees whose windows are open are left as they are.
 
+After a crash, `workmux resurrect` opens the whole stack when one of its worktrees lost a window with an agent, also the worktrees of other repositories and those without an agent. Run it in a repository where an agent worked.
+
 ### Merging
 
 Each repository merges into its own base branch. A member that cannot be merged does not stop the others, a member without commits has nothing to merge, and a summary comes last. Nothing is removed until everything is merged: resolve the problem and run the command again. It skips what is merged already, including squash merges.

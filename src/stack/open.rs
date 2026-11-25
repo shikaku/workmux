@@ -199,7 +199,7 @@ pub(super) fn open_member(
 
 /// Whether the member's agent has a conversation to continue. An agent whose
 /// conversations workmux cannot look up is taken to have one.
-fn has_conversation(member: &StackMemberRecord, context: &WorkflowContext) -> bool {
+pub(super) fn has_conversation(member: &StackMemberRecord, context: &WorkflowContext) -> bool {
     let Some(forker) = context.config.agent.as_deref().and_then(resolve_forker) else {
         return true;
     };
