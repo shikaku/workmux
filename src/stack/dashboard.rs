@@ -308,7 +308,7 @@ impl StackRecord {
             .join(", ")
     }
 
-    fn member_label(&self, name: &str) -> String {
+    pub(super) fn member_label(&self, name: &str) -> String {
         if name == super::MAIN_MEMBER {
             self.project.clone()
         } else {

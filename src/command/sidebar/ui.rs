@@ -15,7 +15,7 @@ use crate::tmux_style;
 use crate::ui::theme::ThemePalette;
 
 use super::app::{SidebarApp, SidebarFilterMode, SidebarLayoutMode, SidebarRow};
-use super::snapshot::group_label;
+use super::stacks;
 use super::template::TokenId;
 use super::template::context::{RowContext, SidebarStatus};
 use super::template::layout::{
@@ -986,6 +986,42 @@ fn header_above(app: &SidebarApp, row: usize) -> Option<usize> {
         .rposition(|r| matches!(r, SidebarRow::Header { .. } | SidebarRow::StaleGroup { .. }))
 }
 
+/// Rows of the headers to pin when the viewport starts at `row`: its
+/// group's, then its stack's.
+fn headers_above(app: &SidebarApp, row: usize) -> Vec<usize> {
+    let stack = match app.rows.get(row) {
+        Some(SidebarRow::Agent(idx)) => app.stack_of_agent(*idx).map(|(header, _)| header),
+        Some(SidebarRow::Stack { .. }) => None,
+        _ => return Vec::new(),
+    };
+    header_above(app, row).into_iter().chain(stack).collect()
+}
+
+/// The headers to pin in a viewport that would start at `full_start`
+/// without them. `start_under` gives its start below that many pinned lines.
+fn sticky_headers(
+    app: &SidebarApp,
+    full_start: usize,
+    height: usize,
+    start_under: impl Fn(usize) -> Option<usize>,
+) -> Vec<usize> {
+    if headers_above(app, full_start).is_empty() {
+        return Vec::new();
+    }
+    let mut pins = Vec::new();
+    for lines in 1..=2.min(height.saturating_sub(1)) {
+        // Re-derive after shrinking: the smaller viewport can start on the
+        // next real header, which then needs no pin.
+        let above = start_under(lines).map_or_else(Vec::new, |start| headers_above(app, start));
+        match above.len().cmp(&lines) {
+            std::cmp::Ordering::Equal => return above,
+            std::cmp::Ordering::Greater => pins = above[..lines].to_vec(),
+            std::cmp::Ordering::Less => {}
+        }
+    }
+    pins
+}
+
 /// Background of the group header band, stepped away from the selection.
 ///
 /// Selection is the sidebar's only other background, so a band that merely
@@ -1023,7 +1059,7 @@ fn header_line(app: &SidebarApp, label: &str, count: usize, width: usize) -> Lin
         indent
     };
     let mut spans = vec![Span::raw(&GROUP_LABEL_INDENT[..indent])];
-    spans.extend(header_spans(app, label, count, width - indent));
+    spans.extend(group_header_spans(app, label, count, width - indent));
     // A template that sets its own `bg=` keeps it; everything else gets the band.
     apply_selection_bg(&mut spans, band);
     pad_spans_to_width(&mut spans, width, Some(band));
@@ -1034,15 +1070,51 @@ fn header_line(app: &SidebarApp, label: &str, count: usize, width: usize) -> Lin
 /// a collapsed group, which gives its first two columns to the chevron.
 const GROUP_LABEL_INDENT: &str = "  ";
 
+/// Header line of a stack. Without the band, the color and the bold of a
+/// group's, so that it does not read as the start of another group.
+fn stack_line(app: &SidebarApp, label: &str, agents: &[usize], width: usize) -> Line<'static> {
+    let members = agents.iter().filter_map(|idx| app.agents.get(*idx));
+    let mut spans = vec![Span::raw(GROUP_LABEL_INDENT)];
+    spans.extend(header_spans(
+        app,
+        label,
+        agents.len(),
+        || status_counts(app, members),
+        width.saturating_sub(display_width(GROUP_LABEL_INDENT)),
+    ));
+    for span in &mut spans {
+        if span.style.fg == Some(app.palette.header) {
+            span.style = span.style.fg(app.palette.text);
+        }
+        span.style = span.style.remove_modifier(Modifier::BOLD);
+    }
+    Line::from(spans)
+}
+
 /// The header template solved for one group, without the band or the indent.
-fn header_spans(app: &SidebarApp, label: &str, count: usize, width: usize) -> Vec<Span<'static>> {
+fn group_header_spans(
+    app: &SidebarApp,
+    label: &str,
+    count: usize,
+    width: usize,
+) -> Vec<Span<'static>> {
+    header_spans(app, label, count, || group_status_counts(app, label), width)
+}
+
+fn header_spans(
+    app: &SidebarApp,
+    label: &str,
+    count: usize,
+    statuses: impl FnOnce() -> Vec<GroupStatusCount>,
+    width: usize,
+) -> Vec<Span<'static>> {
     let statuses = if app
         .templates
         .group_header
         .iter()
         .any(|token| matches!(token, Token::Field(TokenId::GroupStatus)))
     {
-        group_status_counts(app, label)
+        statuses()
     } else {
         Vec::new()
     };
@@ -1062,13 +1134,18 @@ fn group_status_counts(app: &SidebarApp, label: &str) -> Vec<GroupStatusCount> {
     let Some(group_by) = app.group_by else {
         return Vec::new();
     };
+    let in_group = |agent: &&AgentPane| app.stacks.group_label(agent, group_by) == label;
+    status_counts(app, app.agents.iter().filter(in_group))
+}
+
+fn status_counts<'a>(
+    app: &SidebarApp,
+    members: impl Iterator<Item = &'a AgentPane>,
+) -> Vec<GroupStatusCount> {
     // An agent with no status and no staleness has no icon of its own, so it
     // is left out rather than tallied behind a blank.
     let mut counts: Vec<usize> = vec![0; 5];
-    for agent in &app.agents {
-        if group_label(agent, group_by) != label {
-            continue;
-        }
+    for agent in members {
         let bucket = if app.stale_pane_ids.contains(&agent.pane_id) {
             Some(4)
         } else {
@@ -1158,7 +1235,7 @@ fn stale_group_line(
     let marker = format!("{} ", chevron(expanded));
     let marker_cols = display_width(&marker);
     let mut spans = vec![Span::styled(marker, Style::default().fg(marker_fg))];
-    spans.extend(header_spans(
+    spans.extend(group_header_spans(
         app,
         label,
         count,
@@ -1211,7 +1288,14 @@ fn render_compact_list(f: &mut Frame, app: &mut SidebarApp, area: Rect) {
         .map(|(row_idx, row)| match row {
             SidebarRow::Agent(idx) => {
                 let ctx = &contexts[*idx];
-                let mut spans = render_line_with_options(ctx, &template, width, &render_options);
+                let indent = stack_indent(app, *idx);
+                let mut spans = vec![Span::raw(indent)];
+                spans.extend(render_line_with_options(
+                    ctx,
+                    &template,
+                    width.saturating_sub(indent.len()),
+                    &render_options,
+                ));
 
                 // Post-pass: apply selection background where the template has
                 // not already supplied an explicit user `bg=`.
@@ -1223,6 +1307,9 @@ fn render_compact_list(f: &mut Frame, app: &mut SidebarApp, area: Rect) {
             }
             SidebarRow::Header { label, count } => {
                 ListItem::new(header_line(app, label, *count, width))
+            }
+            SidebarRow::Stack { label, agents } => {
+                ListItem::new(stack_line(app, label, agents, width))
             }
             SidebarRow::Rule { label } => ListItem::new(labeled_rule(app, label, width)),
             SidebarRow::StaleTail {
@@ -1254,48 +1341,47 @@ fn render_compact_list(f: &mut Frame, app: &mut SidebarApp, area: Rect) {
     let height = area.height as usize;
     let full_start = compact_offset(app.list_state.offset(), selected, height);
 
-    let mut sticky: Option<usize> = None;
-    let mut start = full_start;
-    if height > 1
-        && matches!(app.rows.get(full_start), Some(SidebarRow::Agent(_)))
-        && header_above(app, full_start).is_some()
-    {
-        let shrunk = compact_offset(app.list_state.offset(), selected, height - 1);
-        // Re-derive after shrinking: the smaller viewport can start on the
-        // next group's real header, which then needs no pin.
-        if !matches!(
-            app.rows.get(shrunk),
-            Some(SidebarRow::Header { .. } | SidebarRow::StaleGroup { .. })
-        ) {
-            sticky = header_above(app, shrunk);
-            start = shrunk;
-        }
-    }
+    let offset = app.list_state.offset();
+    let start_under = |lines| compact_offset(offset, selected, height - lines);
+    let sticky = sticky_headers(app, full_start, height, |lines| Some(start_under(lines)));
 
-    *app.list_state.offset_mut() = start;
-
-    let list_area = match sticky {
-        Some(header_row) => {
-            let pinned = match app.rows.get(header_row) {
-                Some(SidebarRow::Header { label, count }) => {
-                    Some(header_line(app, label, *count, width))
-                }
-                Some(SidebarRow::StaleGroup {
-                    label,
-                    count,
-                    expanded,
-                }) => Some(stale_group_line(
-                    app, label, *count, *expanded, false, width,
-                )),
-                _ => None,
-            };
-            if let Some(line) = pinned {
-                f.render_widget(line, Rect::new(area.x, area.y, area.width, 1));
-            }
-            Rect::new(area.x, area.y + 1, area.width, area.height - 1)
-        }
-        None => area,
+    *app.list_state.offset_mut() = match sticky.len() {
+        0 => full_start,
+        lines => start_under(lines),
     };
+
+    let pinned: Vec<Line> = sticky
+        .iter()
+        .filter_map(|row| match app.rows.get(*row) {
+            Some(SidebarRow::Header { label, count }) => {
+                Some(header_line(app, label, *count, width))
+            }
+            Some(SidebarRow::StaleGroup {
+                label,
+                count,
+                expanded,
+            }) => Some(stale_group_line(
+                app, label, *count, *expanded, false, width,
+            )),
+            Some(SidebarRow::Stack { label, agents }) => {
+                Some(stack_line(app, label, agents, width))
+            }
+            _ => None,
+        })
+        .collect();
+    let pin_rows = pinned.len() as u16;
+    if pin_rows > 0 {
+        f.render_widget(
+            ratatui::text::Text::from(pinned),
+            Rect::new(area.x, area.y, area.width, pin_rows),
+        );
+    }
+    let list_area = Rect::new(
+        area.x,
+        area.y + pin_rows,
+        area.width,
+        area.height - pin_rows,
+    );
     // The pinned band is not a row, so it must not resolve to an agent.
     app.list_area = list_area;
 
@@ -1304,6 +1390,14 @@ fn render_compact_list(f: &mut Frame, app: &mut SidebarApp, area: Rect) {
         .highlight_style(Style::default().bg(app.palette.highlight_row_bg));
 
     render_list(f, app, list, list_area);
+}
+
+/// Indent of an agent's row under a stack's header.
+fn stack_indent(app: &SidebarApp, agent_idx: usize) -> &'static str {
+    match app.stack_of_agent(agent_idx) {
+        Some(_) => stacks::INDENT,
+        None => "",
+    }
 }
 
 /// Keep host highlighting independent of ratatui's selection-driven scrolling.
@@ -1445,6 +1539,14 @@ fn render_tile_list(f: &mut Frame, app: &mut SidebarApp, area: Rect) {
                         app, label, *count, sep_width, opens_list,
                     ));
                 }
+                SidebarRow::Stack { label, agents } => {
+                    let mut lines = Vec::new();
+                    if row_idx > 0 && matches!(app.rows[row_idx - 1], SidebarRow::Agent(_)) {
+                        lines.push(tile_divider(app, sep_width));
+                    }
+                    lines.push(stack_line(app, label, agents, sep_width.saturating_sub(1)));
+                    return ListItem::new(lines);
+                }
                 SidebarRow::Rule { label } => {
                     return ListItem::new(labeled_rule(app, label, sep_width));
                 }
@@ -1498,6 +1600,8 @@ fn render_tile_list(f: &mut Frame, app: &mut SidebarApp, area: Rect) {
             };
             let agent = &app.agents[idx];
             let collapsed = app.renders_collapsed(agent);
+            let indent = stack_indent(app, idx);
+            let body_width = body_width.saturating_sub(indent.len());
             let ctx = RowContext::build(
                 app,
                 agent,
@@ -1540,7 +1644,8 @@ fn render_tile_list(f: &mut Frame, app: &mut SidebarApp, area: Rect) {
 
             // Separator at the top, except after a header, which already
             // closes with one, and except on the very first row. A run of
-            // collapsed rows reads as one block, so no divider splits it.
+            // collapsed rows reads as one block, so no divider splits it. Nor
+            // does one split a stack.
             let mut lines = Vec::new();
             let previous_collapsed = row_idx
                 .checked_sub(1)
@@ -1552,6 +1657,7 @@ fn render_tile_list(f: &mut Frame, app: &mut SidebarApp, area: Rect) {
                 });
             if let Some(previous_collapsed) = previous_collapsed
                 && !(collapsed && previous_collapsed)
+                && indent.is_empty()
             {
                 lines.push(tile_divider(app, sep_width));
             }
@@ -1568,7 +1674,8 @@ fn render_tile_list(f: &mut Frame, app: &mut SidebarApp, area: Rect) {
                 }
                 visible_lines += 1;
 
-                let mut line_spans: Vec<Span> = vec![Span::styled("▌ ", stripe_bg_style)];
+                let mut line_spans: Vec<Span> =
+                    vec![Span::raw(indent), Span::styled("▌ ", stripe_bg_style)];
 
                 // Chrome: icon column (status icon on line 1, blank on lines 2+)
                 if line_idx == 0 {
@@ -1606,6 +1713,7 @@ fn render_tile_list(f: &mut Frame, app: &mut SidebarApp, area: Rect) {
             // If all lines were empty, render at least one blank line so the tile doesn't collapse
             if visible_lines == 0 {
                 lines.push(Line::from(vec![
+                    Span::raw(indent),
                     Span::styled("▌ ", stripe_bg_style),
                     Span::raw("  "),
                     Span::raw(" "),
@@ -1629,53 +1737,51 @@ fn render_tile_list(f: &mut Frame, app: &mut SidebarApp, area: Rect) {
     let full_height = area.height as usize;
     let full_view = tile_viewport(&heights, app.list_state.offset(), selected_row, full_height);
 
-    // Pin the current group's header when the viewport opens mid-group. The
-    // pin renders exactly like a header that opens the list: one label line.
-    const PIN_ROWS: usize = 1;
-    let mut sticky: Option<usize> = None;
+    // Pin the current group's and stack's headers when the viewport opens
+    // below them. A pin renders exactly like a header that opens the list: one
+    // label line.
+    let offset = app.list_state.offset();
+    // The selected tile must still fit.
+    let view_under = |lines| {
+        tile_viewport(&heights, offset, selected_row, full_height - lines)
+            .filter(|view| (view.start..view.end).contains(&selected_row))
+    };
+    let mut sticky = Vec::new();
     let mut viewport = full_view;
-    if let Some(view) = &viewport
-        && full_height > PIN_ROWS
-        && matches!(app.rows.get(view.start), Some(SidebarRow::Agent(_)))
-        && header_above(app, view.start).is_some()
-        && let Some(shrunk) = tile_viewport(
-            &heights,
-            app.list_state.offset(),
-            selected_row,
-            full_height - PIN_ROWS,
-        )
-        // Re-derive after shrinking: the smaller viewport can start on the
-        // next group's real header, and the selected tile must still fit.
-        && !matches!(
-            app.rows.get(shrunk.start),
-            Some(SidebarRow::Header { .. } | SidebarRow::StaleGroup { .. })
-        )
-        && (shrunk.start..shrunk.end).contains(&selected_row)
-    {
-        sticky = header_above(app, shrunk.start);
-        viewport = Some(shrunk);
+    if let Some(view) = &viewport {
+        sticky = sticky_headers(app, view.start, full_height, |lines| {
+            view_under(lines).map(|view| view.start)
+        });
+        if !sticky.is_empty() {
+            viewport = view_under(sticky.len());
+        }
     }
 
     let more = viewport.as_ref().is_some_and(|view| view.more);
-    let pin_rows = u16::from(sticky.is_some()) * PIN_ROWS as u16;
-    if let Some(header_row) = sticky
-        && let Some(lines) = match app.rows.get(header_row) {
+    let pinned: Vec<Line> = sticky
+        .iter()
+        .flat_map(|row| match app.rows.get(*row) {
             Some(SidebarRow::Header { label, count }) => {
-                Some(tile_header_lines(app, label, *count, sep_width, true))
+                tile_header_lines(app, label, *count, sep_width, true)
             }
             Some(SidebarRow::StaleGroup {
                 label,
                 count,
                 expanded,
-            }) => Some(vec![stale_group_line(
+            }) => vec![stale_group_line(
                 app, label, *count, *expanded, false, sep_width,
-            )]),
-            _ => None,
-        }
-    {
+            )],
+            Some(SidebarRow::Stack { label, agents }) => {
+                vec![stack_line(app, label, agents, sep_width.saturating_sub(1))]
+            }
+            _ => Vec::new(),
+        })
+        .collect();
+    let pin_rows = pinned.len() as u16;
+    if pin_rows > 0 {
         f.render_widget(
-            ratatui::text::Text::from(lines),
-            Rect::new(area.x, area.y, area.width, PIN_ROWS as u16),
+            ratatui::text::Text::from(pinned),
+            Rect::new(area.x, area.y, area.width, pin_rows),
         );
     }
     let list_area = Rect::new(
@@ -2242,6 +2348,148 @@ mod tests {
                 .iter()
                 .any(|line| line.trim() == "api                 3")
         );
+    }
+
+    /// The grouped fixture with the last two agents of `api` as one stack.
+    fn stack_app(mode: SidebarLayoutMode) -> SidebarApp {
+        let mut app = grouped_tile_app();
+        app.layout_mode = mode;
+        app.templates.tiles = ["{primary} {fill} {elapsed}", "{pane_title}"]
+            .into_iter()
+            .map(|line| super::super::template::parser::parse_line(line).unwrap())
+            .collect();
+        app.agents[1].window_name = "wm-feat-tax".to_string();
+        app.stacks = stacks::Stacks::of_panes(&[
+            ("%1", "feat-tax", "cms", 0, "api"),
+            ("%2", "feat-tax", "portal", 1, "api"),
+        ]);
+        app.rebuild_rows();
+        app.list_state.select(app.row_of_agent(0));
+        app
+    }
+
+    #[test]
+    fn a_stack_header_names_the_feature_and_its_rows_the_members() {
+        let mut app = stack_app(SidebarLayoutMode::Tiles);
+        let lines = rendered(&mut app, 30, 14);
+        assert!(lines[0].starts_with("  api ") && lines[0].ends_with(" 3"));
+        assert!(lines[1].starts_with("▌ "), "{lines:?}");
+        assert!(lines[3].starts_with('─'));
+        assert!(lines[4].starts_with("  feat-tax ") && lines[4].ends_with(" 2"));
+        assert_eq!(lines[4].len(), lines[0].len(), "the counts line up");
+        assert!(lines[5].starts_with("  ▌ ") && lines[5].ends_with("cms"));
+        // No divider inside the stack, one after it.
+        assert!(lines[7].starts_with("  ▌ ") && lines[7].ends_with("portal"));
+        assert!(lines[9].starts_with('─'));
+
+        let mut app = stack_app(SidebarLayoutMode::Compact);
+        let lines = rendered(&mut app, 30, 8);
+        assert!(lines[1].contains("auth-refresh"));
+        assert!(lines[2].trim().starts_with("feat-tax ") && lines[2].ends_with(" 2"));
+        assert_eq!(lines[2].len(), lines[0].len(), "the counts line up");
+        assert!(lines[3].starts_with("  ") && lines[3].contains("cms"));
+        assert!(lines[4].contains("portal"));
+        assert!(lines[5].contains("mobile"));
+    }
+
+    #[test]
+    fn a_stack_header_is_set_apart_from_a_group_header() {
+        let mut app = stack_app(SidebarLayoutMode::Tiles);
+        let mut terminal = Terminal::new(TestBackend::new(30, 14)).unwrap();
+        terminal.draw(|f| render_sidebar(f, &mut app)).unwrap();
+        let buffer = terminal.backend().buffer();
+        assert_eq!(buffer[(2, 0)].fg, app.palette.header);
+        assert_eq!(buffer[(2, 4)].fg, app.palette.text);
+        assert!(buffer[(2, 0)].modifier.contains(Modifier::BOLD));
+        assert!(!buffer[(2, 4)].modifier.contains(Modifier::BOLD));
+        assert_ne!(buffer[(2, 4)].bg, group_band_bg(&app.palette));
+    }
+
+    #[test]
+    fn the_headers_of_a_group_and_a_stack_are_both_pinned() {
+        for mode in [SidebarLayoutMode::Compact, SidebarLayoutMode::Tiles] {
+            let mut app = stack_app(mode);
+            app.select_index(2);
+            // Only the second member fits below two pinned lines.
+            let height = if mode == SidebarLayoutMode::Tiles {
+                5
+            } else {
+                3
+            };
+            let lines = rendered(&mut app, 30, height);
+            assert!(lines[0].trim().starts_with("api"), "{mode:?}: {lines:?}");
+            assert!(
+                lines[1].trim().starts_with("feat-tax"),
+                "{mode:?}: {lines:?}"
+            );
+            assert!(lines[2].contains("portal"), "{mode:?}: {lines:?}");
+            // The pins are not rows: a click on them reaches no agent.
+            assert_eq!(app.hit_test(3, 0), None, "{mode:?}");
+            assert_eq!(app.hit_test(3, 1), None, "{mode:?}");
+            assert_eq!(app.hit_test(3, 2), Some(2), "{mode:?}");
+        }
+    }
+
+    #[test]
+    fn a_stale_member_stays_under_its_header_as_one_line() {
+        let mut app = stack_app(SidebarLayoutMode::Tiles);
+        app.collapse_stale = true;
+        app.agents[2].status = None;
+        app.refresh_stale_pane_ids();
+        app.rebuild_rows();
+        app.list_state.select(app.row_of_agent(0));
+        let lines = rendered(&mut app, 30, 14);
+        assert!(lines[7].ends_with("portal"), "{lines:?}");
+        assert!(lines[8].starts_with('─'), "{lines:?}");
+        assert!(!lines.iter().any(|line| line.contains("stale")));
+
+        // The whole stack goes to the tail, and opens with its header there.
+        app.agents[1].status = None;
+        app.refresh_stale_pane_ids();
+        app.rebuild_rows();
+        let lines = rendered(&mut app, 30, 14);
+        assert_eq!(lines[4].trim(), "▸ 2 stale");
+        app.expanded_groups.insert("api".to_string());
+        app.rebuild_rows();
+        let lines = rendered(&mut app, 30, 14);
+        assert!(lines[5].starts_with("  feat-tax"), "{lines:?}");
+        assert!(lines[6].ends_with("cms") && lines[7].ends_with("portal"));
+    }
+
+    #[test]
+    fn a_stack_is_drawn_in_any_space() {
+        for mode in [SidebarLayoutMode::Compact, SidebarLayoutMode::Tiles] {
+            for (width, height) in (1..12).flat_map(|w| (1..12).map(move |h| (w, h))) {
+                for selected in 0..6 {
+                    let mut app = stack_app(mode);
+                    app.select_index(selected);
+                    rendered(&mut app, width, height);
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn keys_and_numbers_skip_a_stack_header() {
+        let mut app = stack_app(SidebarLayoutMode::Tiles);
+        app.next();
+        assert_eq!(app.selected_agent_idx(), Some(1));
+        app.previous();
+        assert_eq!(app.selected_agent_idx(), Some(0));
+        assert_eq!(app.jump_numbers[..3], [Some(0), Some(1), Some(2)]);
+    }
+
+    #[test]
+    fn the_top_bar_has_no_stack_headers() {
+        let mut app = stack_app(SidebarLayoutMode::Tiles);
+        app.position = crate::config::SidebarPosition::Top;
+        app.rebuild_rows();
+        assert!(
+            app.rows
+                .iter()
+                .all(|row| matches!(row, SidebarRow::Agent(_)))
+        );
+        assert_eq!(app.stack_of_agent(1), None);
     }
 
     #[test]

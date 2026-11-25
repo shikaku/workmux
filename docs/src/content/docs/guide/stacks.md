@@ -131,6 +131,10 @@ The Worktrees tab acts on whole stacks too. It lists one project, and the detail
 - `Enter` goes to the worktree's agent, or else opens the windows of the stack and focuses the selected one. `c` closes them all.
 - `R` offers a stack as one row, which can be selected when every member is merged, closed or gone and has nothing uncommitted. Otherwise the row says what keeps it.
 
+### In the sidebar
+
+The agents of a stack stand together under a header with the name of the main worktree's window, see [Stacks in the sidebar](/guide/sidebar/#stacks). `workmux sidebar next`, `prev` and `jump` follow that order.
+
 ### Merging
 
 Each repository merges into its own base branch. A member that cannot be merged does not stop the others, a member without commits has nothing to merge, and a summary comes last. Nothing is removed until everything is merged: resolve the problem and run the command again. It skips what is merged already, including squash merges.

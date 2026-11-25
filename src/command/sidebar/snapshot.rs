@@ -12,6 +12,7 @@ use crate::github::{CheckSummary, PrSummary};
 use crate::multiplexer::{AgentPane, AgentStatus};
 
 use super::app::{SidebarFilterMode, SidebarLayoutMode};
+use super::stacks::Stacks;
 
 #[derive(Debug, Clone, PartialEq)]
 pub(crate) struct PrPathEntry {
@@ -76,6 +77,9 @@ pub struct SidebarSnapshot {
     #[serde(default = "default_stale_threshold_secs")]
     pub stale_threshold_secs: u64,
     pub agents: Vec<AgentPane>,
+    /// The agents that work in a stack.
+    #[serde(default)]
+    pub stacks: Stacks,
     /// Increments whenever the daemon reloads the merged config.
     /// Clients use this to trigger their own per-project config reload.
     #[serde(default)]
@@ -112,10 +116,14 @@ pub fn group_label(agent: &AgentPane, group_by: SidebarGroupBy) -> String {
 
 /// Alphabetical group ordering: case-insensitive, with the raw label breaking
 /// ties so labels differing only in case keep a deterministic order.
-fn group_sort_key(agent: &AgentPane, group_by: Option<SidebarGroupBy>) -> (String, String) {
+fn group_sort_key(
+    agent: &AgentPane,
+    group_by: Option<SidebarGroupBy>,
+    stacks: &Stacks,
+) -> (String, String) {
     match group_by {
         Some(mode) => {
-            let label = group_label(agent, mode);
+            let label = stacks.group_label(agent, mode);
             (label.to_lowercase(), label)
         }
         None => (String::new(), String::new()),
@@ -197,6 +205,7 @@ fn dormant_groups(
     group_by: Option<SidebarGroupBy>,
     now: u64,
     staleness: &StalenessContext<'_>,
+    stacks: &Stacks,
 ) -> HashSet<String> {
     let Some(mode) = group_by else {
         return HashSet::new();
@@ -204,7 +213,7 @@ fn dormant_groups(
     let mut all = HashSet::new();
     let mut live = HashSet::new();
     for agent in agents {
-        let label = group_label(agent, mode);
+        let label = stacks.group_label(agent, mode);
         if !staleness.is_stale(agent, now) {
             live.insert(label.clone());
         }
@@ -218,6 +227,8 @@ fn dormant_groups(
 /// ordering within each group. Grouping only prefixes the key, so an agent can
 /// never leave its group. Ordering stays with the daemon so the published pane
 /// list, `{idx}` and `workmux sidebar jump` agree with what clients draw.
+///
+/// The agents of a stack stand together.
 fn order_agents(
     agents: &mut [AgentPane],
     group_by: Option<SidebarGroupBy>,
@@ -225,18 +236,22 @@ fn order_agents(
     now: u64,
     staleness: &StalenessContext<'_>,
     sink_dormant_groups: bool,
+    stacks: &Stacks,
 ) {
     let dormant = if sink_dormant_groups {
-        dormant_groups(agents, group_by, now, staleness)
+        dormant_groups(agents, group_by, now, staleness, stacks)
     } else {
         HashSet::new()
     };
     // With collapsing, staleness also ranks inside a group so the stale agents
     // form one contiguous tail that a single toggle row can stand for, whatever
     // the configured sort does.
+    let folded = stacks.folded(agents, group_by, |agent| {
+        sink_dormant_groups && staleness.is_stale(agent, now)
+    });
     let group_sort_key = |agent: &AgentPane| {
-        let (lower, label) = group_sort_key(agent, group_by);
-        let stale = sink_dormant_groups && staleness.is_stale(agent, now);
+        let (lower, label) = group_sort_key(agent, group_by, stacks);
+        let stale = folded.contains(&agent.pane_id);
         (dormant.contains(&label), lower, label, stale)
     };
     match sort {
@@ -267,6 +282,7 @@ fn order_agents(
             )
         }),
     }
+    stacks.gather(agents, group_by);
 }
 
 /// Whether an agent can be reached by `workmux sidebar next|prev|jump <N>`.
@@ -311,6 +327,8 @@ pub(crate) struct SnapshotInputs {
     pub check_statuses: HashMap<PathBuf, CheckPathEntry>,
     pub sleeping_pane_ids: HashSet<String>,
     pub interrupted_pane_ids: HashSet<String>,
+    /// The agents that work in a stack.
+    pub stacks: Stacks,
 }
 
 /// Build a snapshot from reconciled agents and tmux state.
@@ -337,6 +355,7 @@ pub(crate) fn build_snapshot(input: SnapshotInputs) -> SidebarSnapshot {
         check_statuses,
         sleeping_pane_ids,
         interrupted_pane_ids,
+        stacks,
     } = input;
 
     let done_icon = status_icons.done();
@@ -392,7 +411,15 @@ pub(crate) fn build_snapshot(input: SnapshotInputs) -> SidebarSnapshot {
         interrupted: &interrupted_pane_ids,
         stale_threshold_secs,
     };
-    order_agents(&mut agents, group_by, sort, now, &staleness, collapse_stale);
+    order_agents(
+        &mut agents,
+        group_by,
+        sort,
+        now,
+        &staleness,
+        collapse_stale,
+        &stacks,
+    );
 
     // Prune sleeping set to only include live agents
     let live_sleeping: HashSet<String> = sleeping_pane_ids
@@ -449,6 +476,7 @@ pub(crate) fn build_snapshot(input: SnapshotInputs) -> SidebarSnapshot {
         collapse_stale,
         stale_threshold_secs,
         agents,
+        stacks,
         config_version: 0,
     }
 }
@@ -652,7 +680,15 @@ mod tests {
             interrupted: &interrupted,
             stale_threshold_secs: STALE_THRESHOLD_SECS,
         };
-        order_agents(&mut agents, group_by, sort, now, &staleness, false);
+        order_agents(
+            &mut agents,
+            group_by,
+            sort,
+            now,
+            &staleness,
+            false,
+            &Stacks::default(),
+        );
         order(&agents)
     }
 
@@ -770,6 +806,7 @@ mod tests {
             NOW + 30,
             &staleness,
             false,
+            &Stacks::default(),
         );
         assert_eq!(order(&agents), first);
     }
@@ -796,6 +833,7 @@ mod tests {
             NOW,
             &staleness,
             true,
+            &Stacks::default(),
         );
         assert_eq!(order(&agents), ["%2", "%1"]);
 
@@ -808,6 +846,7 @@ mod tests {
             NOW,
             &staleness,
             false,
+            &Stacks::default(),
         );
         assert_eq!(order(&agents), ["%1", "%2"]);
     }
@@ -845,8 +884,40 @@ mod tests {
             NOW,
             &staleness,
             false,
+            &Stacks::default(),
         );
         assert_eq!(order(&agents), ["%1", "%2", "%3"]);
+    }
+
+    #[test]
+    fn a_stack_keeps_its_stale_agent_and_its_group_awake() {
+        let now = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .unwrap_or_default()
+            .as_secs();
+        let stale = 6 * 60 * 60;
+        // The main agent of the stack is stale, the other repository's is not.
+        let agents = vec![
+            grouped_agent("portal", "s", 1, 30, now),
+            grouped_agent("shop", "s", 2, stale, now),
+            grouped_agent("shop", "s", 3, stale, now),
+            grouped_agent("web", "s", 4, 30, now),
+        ];
+        let snapshot = build_snapshot(SnapshotInputs {
+            agents,
+            group_by: Some(SidebarGroupBy::Project),
+            sort: SidebarSort::Recency,
+            collapse_stale: true,
+            stacks: Stacks::of_panes(&[
+                ("%1", "x", "portal", 1, "shop"),
+                ("%3", "x", "cms", 0, "shop"),
+            ]),
+            ..Default::default()
+        });
+        // Both under `shop`, which does not sink, ahead of its stale tail.
+        assert_eq!(order(&snapshot.agents), ["%3", "%1", "%2", "%4"]);
+        assert!(!is_jump_target(&snapshot, &snapshot.agents[0]));
+        assert!(is_jump_target(&snapshot, &snapshot.agents[1]));
     }
 
     #[test]

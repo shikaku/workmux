@@ -167,6 +167,7 @@ pub fn run() -> Result<()> {
     let mut project_config_cache = ProjectConfigCache::default();
     let mut seen_config_version = 0;
     let mut last_config_dirs: HashSet<PathBuf> = HashSet::new();
+    let mut stack_index = crate::stack::sidebar::Index::default();
 
     while !term.load(Ordering::Relaxed) {
         let now = Instant::now();
@@ -363,6 +364,7 @@ pub fn run() -> Result<()> {
                     pr_statuses: snapshot_status_cache(git_status_enabled, &pr_cache),
                     check_statuses: snapshot_status_cache(git_status_enabled, &check_cache),
                     sleeping_pane_ids: tmux_state.prefs.sleeping_panes.clone(),
+                    stacks: super::stacks::Stacks::seat(agents, &mut stack_index),
                 },
                 &mut inactivity_tracker,
                 &last_interrupted,
