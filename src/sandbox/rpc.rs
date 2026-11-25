@@ -672,6 +672,13 @@ fn handle_set_status(status: &str, prompt: Option<&str>, ctx: &RpcContext) -> Rp
                 !config.prompt_capture_enabled(),
             );
             crate::command::sidebar::request_refresh_for(&*ctx.mux);
+            crate::command::set_window_status::status_command::run(
+                config,
+                &*ctx.mux,
+                &ctx.pane_id,
+                None,
+                None,
+            );
             return RpcResponse::Ok;
         }
         _ => {
@@ -701,6 +708,13 @@ fn handle_set_status(status: &str, prompt: Option<&str>, ctx: &RpcContext) -> Rp
                 crate::notifications::schedule_status(&config.notifications, &transition);
             }
             crate::command::sidebar::request_refresh_for(&*ctx.mux);
+            crate::command::set_window_status::status_command::run(
+                config,
+                &*ctx.mux,
+                &ctx.pane_id,
+                agent_status,
+                None,
+            );
             RpcResponse::Ok
         }
         Err(e) => RpcResponse::Error {

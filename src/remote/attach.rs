@@ -357,6 +357,23 @@ impl StatusMirror {
         };
         match result {
             Ok(()) => {
+                // Fork: the first observation is not news.
+                if self.shown.is_some() {
+                    let status = match &step {
+                        Mirror::Status(agent) => Some(agent.status),
+                        Mirror::Clear => Some(None),
+                        _ => None,
+                    };
+                    if let Some(status) = status {
+                        set_window_status::status_command::run(
+                            &self.config,
+                            mux,
+                            &self.pane_id,
+                            status,
+                            None,
+                        );
+                    }
+                }
                 self.shown = Some(match step {
                     Mirror::Status(agent) | Mirror::Metadata(agent) => Some(agent),
                     _ => None,

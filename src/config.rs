@@ -1014,6 +1014,12 @@ pub struct Config {
     #[serde(default)]
     pub status_icons: StatusIcons,
 
+    /// Fork: shell command run on every status update of an agent, with
+    /// `WORKMUX_STATUS`, `WORKMUX_PANE`, `WORKMUX_AGENT` and `WORKMUX_MESSAGE`
+    /// in its environment. Global configuration only. Default: unset.
+    #[serde(default)]
+    pub status_command: Option<String>,
+
     /// Configuration for LLM-based branch name generation
     #[serde(default)]
     pub auto_name: Option<AutoNameConfig>,
@@ -3255,6 +3261,8 @@ impl Config {
             placement,
         );
 
+        merged.status_command = self.status_command;
+
         // A stack belongs to one project.
         if self.stack.is_some() {
             tracing::warn!("'stack' in the global config is ignored, put it in .workmux.yaml");
@@ -5430,6 +5438,15 @@ sidebar:
         let project: Config =
             serde_yaml::from_str("sidebar:\n  sink_stale_groups: true\n").unwrap();
         assert!(!global.merge(project).sidebar.sink_stale_groups());
+    }
+
+    #[test]
+    fn status_command_is_global_only() {
+        let with_command = || -> Config { serde_yaml::from_str("status_command: notify").unwrap() };
+        let merged = with_command().merge(Config::default());
+        assert_eq!(merged.status_command.as_deref(), Some("notify"));
+        let merged = Config::default().merge(with_command());
+        assert_eq!(merged.status_command, None);
     }
 
     #[test]

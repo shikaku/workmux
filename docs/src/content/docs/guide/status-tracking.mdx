@@ -73,6 +73,19 @@ claude plugin install workmux-status
 
 Alternatively, you can manually add the hooks to `~/.claude/settings.json`. See [.claude-plugin/plugin.json](https://github.com/raine/workmux/blob/main/.claude-plugin/plugin.json) for the hook configuration.
 
+### Background work (fork)
+
+When a turn ends while subagents or workflows started by Claude Code still run in
+the background, the agent stays working: it goes on by itself when they finish.
+Background shells, such as a dev server, do not count, because they can outlive the
+turn indefinitely.
+
+In tmux, a conversation moved to the background (`/bg`, the agent view) keeps
+updating the pane that shows it. Claude's hooks then do not name a pane, so workmux
+looks for the pane of the same background job, for the pane whose conversation
+continued in this one, or for the pane running `claude attach`. A background session
+that no pane shows updates nothing.
+
 ## Pi setup
 
 If you prefer manual setup, copy the workmux status extension to your global pi extensions directory:
@@ -314,6 +327,27 @@ Limits:
 - Notifications fire even when you are looking at the agent's window.
 - macOS shows them under Terminal, so Terminal needs notification permission
   in System Settings. Linux needs a running notification server.
+
+## Running a command on status updates (fork)
+
+`status_command` runs a shell command on every status update of any agent, for
+example to show a desktop notification. Global configuration only:
+
+```yaml
+# ~/.config/workmux/config.yaml
+status_command: my-notify "$WORKMUX_STATUS" "$WORKMUX_PANE" "$WORKMUX_MESSAGE"
+```
+
+| Variable          | Value                                                                                                                 |
+| ----------------- | --------------------------------------------------------------------------------------------------------------------- |
+| `WORKMUX_STATUS`  | `working`, `waiting`, `done` or `clear`                                                                               |
+| `WORKMUX_PANE`    | Pane ID, such as `%12` in tmux                                                                                        |
+| `WORKMUX_AGENT`   | Agent kind, such as `claude`; empty when unknown                                                                      |
+| `WORKMUX_MESSAGE` | What the agent asks (`waiting`) or the answer it finished with (`done`), if its hook says so; at most 4000 characters |
+
+The agent does not wait for the command, and its output is discarded. `working`
+comes with every tool call, so keep the command cheap. Sandboxed and remote agents
+have no `WORKMUX_MESSAGE`.
 
 ## Interrupted agent detection
 

@@ -8,6 +8,9 @@ use std::io::{IsTerminal, Read, Seek, SeekFrom};
 use std::path::Path;
 use tracing::warn;
 
+mod background;
+pub(crate) mod status_command;
+
 use crate::config::Config;
 use crate::multiplexer::{
     AgentStatus, BackendType, LivePaneInfo, Multiplexer, STATUS_TARGET_BACKEND_ENV,
@@ -26,6 +29,18 @@ pub enum SetWindowStatusCommand {
     Done,
     /// Clear the status
     Clear,
+}
+
+impl SetWindowStatusCommand {
+    /// The status it sets, `None` when it clears the status.
+    fn status(&self) -> Option<AgentStatus> {
+        match self {
+            Self::Working => Some(AgentStatus::Working),
+            Self::Waiting => Some(AgentStatus::Waiting),
+            Self::Done => Some(AgentStatus::Done),
+            Self::Clear => None,
+        }
+    }
 }
 
 #[derive(Debug, PartialEq, Eq)]
@@ -90,6 +105,7 @@ pub fn run(cmd: SetWindowStatusCommand) -> Result<()> {
 
     let config = Config::load(None)?;
     let hook = read_hook_input();
+    let cmd = background::effective_status(cmd, hook.as_ref());
     run_for_status_target(hook.as_ref(), |mux, pane_id| {
         apply_status_update(
             &cmd,
@@ -98,7 +114,11 @@ pub fn run(cmd: SetWindowStatusCommand) -> Result<()> {
             pane_id,
             hook.as_ref().and_then(HookInput::session_id),
             hook.as_ref().and_then(HookInput::prompt),
-        )
+        )?;
+        let status = cmd.status();
+        let message = hook.as_ref().and_then(|hook| hook.extra.message(status));
+        status_command::run(&config, mux, pane_id, status, message);
+        Ok(())
     })
 }
 
@@ -181,8 +201,12 @@ fn run_for_status_target(
     // session binding or process ancestry with agent-specific ownership checks.
     for backend in status_backend_candidates() {
         let mux = create_backend(backend);
-        if let Some(pane_id) = resolve_status_pane_id(&*mux, hook) {
-            return update(&*mux, &pane_id);
+        if let Some(pane_id) =
+            resolve_status_pane_id(&*mux, hook).or_else(|| background::find_pane(&*mux, hook))
+        {
+            let updated = update(&*mux, &pane_id);
+            background::remember_session(&*mux, hook);
+            return updated;
         }
     }
 
@@ -197,12 +221,7 @@ fn apply_status_update(
     agent_session_id: Option<&str>,
     prompt: Option<&str>,
 ) -> Result<()> {
-    let change = match cmd {
-        SetWindowStatusCommand::Working => Some(AgentStatus::Working),
-        SetWindowStatusCommand::Waiting => Some(AgentStatus::Waiting),
-        SetWindowStatusCommand::Done => Some(AgentStatus::Done),
-        SetWindowStatusCommand::Clear => None,
-    };
+    let change = cmd.status();
     apply_status(config, mux, pane_id, change, agent_session_id, prompt, None)
 }
 
@@ -337,6 +356,8 @@ struct HookInput {
         deserialize_with = "lenient_string"
     )]
     initial_prompt: Option<String>,
+    #[serde(flatten)]
+    extra: background::HookExtra,
 }
 
 fn lenient_string<'de, D>(deserializer: D) -> Result<Option<String>, D::Error>
@@ -682,7 +703,8 @@ fn register_via_rpc() -> Result<()> {
 }
 
 fn run_via_rpc(cmd: SetWindowStatusCommand) -> Result<()> {
-    let status = match cmd {
+    let hook = read_hook_input();
+    let status = match background::effective_status(cmd, hook.as_ref()) {
         SetWindowStatusCommand::Working => "working",
         SetWindowStatusCommand::Waiting => "waiting",
         SetWindowStatusCommand::Done => "done",
@@ -692,7 +714,7 @@ fn run_via_rpc(cmd: SetWindowStatusCommand) -> Result<()> {
     // Delegation markers do not cross the RPC boundary, so the guest filters
     // them. Normalizing also bounds the request size; the host applies the
     // capture setting.
-    let prompt = read_hook_input()
+    let prompt = hook
         .as_ref()
         .and_then(HookInput::prompt)
         .and_then(normalize_prompt);
@@ -722,7 +744,7 @@ fn run_status_via_rpc(status: &str, prompt: Option<String>) -> Result<()> {
 mod tests {
     use super::*;
 
-    fn live_pane(pid: u32, command: &str) -> LivePaneInfo {
+    pub(super) fn live_pane(pid: u32, command: &str) -> LivePaneInfo {
         LivePaneInfo {
             pid: Some(pid),
             current_command: Some(command.to_string()),
@@ -736,7 +758,7 @@ mod tests {
         }
     }
 
-    fn agent_state(pane_id: &str, pane_pid: u32, agent_session_id: &str) -> AgentState {
+    pub(super) fn agent_state(pane_id: &str, pane_pid: u32, agent_session_id: &str) -> AgentState {
         AgentState {
             pane_key: crate::state::PaneKey {
                 backend: "tmux".to_string(),
@@ -1163,6 +1185,7 @@ mod tests {
             agent_id: None,
             subagent_type: None,
             initial_prompt: None,
+            extra: Default::default(),
         };
 
         assert!(continuation_owns_ancestry_pane(
@@ -1187,6 +1210,7 @@ mod tests {
             agent_id: None,
             subagent_type: None,
             initial_prompt: None,
+            extra: Default::default(),
         };
         assert!(!continuation_owns_ancestry_pane(
             &agents,
