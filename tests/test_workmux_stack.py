@@ -1356,6 +1356,83 @@ class TestStackAgents:
         assert "Timeout waiting for: portal" in result.stderr
 
 
+class TestStackResurrect:
+    def crash(self, stack: Stack) -> None:
+        stack.env.stop_server()
+        stack.env.start_server()
+
+    @pytest.mark.parametrize("repo", ["cms", "portal"])
+    def test_restores_the_whole_stack(self, agents: Stack, repo: str):
+        cwd = getattr(agents, repo)
+        self.crash(agents)
+
+        result = agents.run("resurrect --dry-run", cwd=cwd)
+        assert "would restore 2 worktree(s)" in result.stdout
+        assert_window_not_exists(agents.env, "wm-feat-x")
+
+        agents.run("resurrect", cwd=cwd)
+
+        assert isinstance(agents.env, TmuxEnvironment)
+        for window in AGENT_WINDOWS:
+            assert_window_exists(agents.env, window)
+        out = agents.env.tmux(
+            ["list-panes", "-a", "-F", "#{window_name} #{pane_start_path}"]
+        ).stdout
+        assert "feat-x/packages/cms" in out
+        result = agents.run("resurrect", cwd=cwd)
+        assert "othing to restore" in result.stdout
+
+    def test_member_without_an_agent_comes_along(
+        self, stack: Stack, workmux_exe_path: Path
+    ):
+        panes = [{"focus": True}]
+        stack.configure(stack.portal, panes=panes, agent="claude")
+        stack.run("add feat/x -b")
+        wait_for_window_ready(stack.env, "wm-feat-x-portal")
+        mark_agent_state(stack.env, workmux_exe_path, "wm-feat-x-portal", "done")
+        assert poll_until(lambda: len(list_agent_state_files(stack.env)) == 1)
+        self.crash(stack)
+
+        stack.run("resurrect", cwd=stack.portal)
+
+        assert_window_exists(stack.env, "wm-feat-x")
+        assert_window_exists(stack.env, "wm-feat-x-portal")
+
+    @pytest.mark.parametrize("repo", ["cms", "portal"])
+    def test_open_windows_are_left_alone(self, agents: Stack, repo: str):
+        self.crash(agents)
+        agents.run("open feat-x --only -b")
+
+        result = agents.run("resurrect", cwd=getattr(agents, repo))
+
+        assert "skipping (already open)" in result.stdout
+        assert "Restored 1 worktree(s): portal/feat-x" in result.stdout
+        windows = agents.env.list_windows()
+        assert [windows.count(window) for window in AGENT_WINDOWS] == [1, 1]
+
+    def test_stack_that_is_open_is_left_alone(self, agents: Stack):
+        result = agents.run("resurrect")
+
+        assert "Nothing to restore" in result.stdout
+        assert "feat-x" in result.stdout
+        windows = agents.env.list_windows()
+        assert [windows.count(window) for window in AGENT_WINDOWS] == [1, 1]
+
+    def test_worktrees_outside_stacks_come_back_as_before(
+        self, agents: Stack, workmux_exe_path: Path
+    ):
+        agents.run("add solo -b --only")
+        wait_for_window_ready(agents.env, "wm-solo")
+        mark_agent_state(agents.env, workmux_exe_path, "wm-solo", "done")
+        assert poll_until(lambda: len(list_agent_state_files(agents.env)) == 3)
+        self.crash(agents)
+
+        result = agents.run("resurrect")
+
+        assert "Restored 3 worktree(s)" in result.stdout
+        assert_window_exists(agents.env, "wm-solo")
+
+
 class TestStackSandbox:
     """What a sandboxed agent asks for runs on the host with a frozen config."""
 

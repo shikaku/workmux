@@ -1,0 +1,185 @@
+//! Restoring whole stacks after a crash: a stack that lost a window with an
+//! agent in it is opened as one.
+
+use anyhow::{Context, Result};
+
+use super::open::{has_conversation, open_member};
+use super::record::{StackMemberRecord, StackRecord};
+use super::scope::{find, handle_of, same_path};
+use crate::git;
+use crate::multiplexer::Multiplexer;
+use crate::multiplexer::types::ResumeMode;
+use crate::state::StateStore;
+use crate::workflow::resurrect::{self, ResurrectAction, ResurrectCandidate};
+use crate::workflow::{SetupOptions, WorkflowContext};
+
+pub struct LostStack {
+    record: StackRecord,
+    members: Vec<LostMember>,
+}
+
+struct LostMember {
+    member: StackMemberRecord,
+    context: WorkflowContext,
+    is_open: bool,
+    /// The agents that ran in it.
+    candidate: Option<ResurrectCandidate>,
+}
+
+/// Take the worktrees of stacks that are to be restored out of `candidates`,
+/// which are those of the repository the command runs in.
+pub fn plan(
+    candidates: &mut Vec<ResurrectCandidate>,
+    store: &StateStore,
+    mux: &dyn Multiplexer,
+) -> Result<Vec<LostStack>> {
+    let cwd = std::env::current_dir().context("Failed to get current directory")?;
+    let mut records: Vec<StackRecord> = Vec::new();
+    for candidate in candidates.iter() {
+        if let Some((record, _)) = find(&candidate.handle, &cwd)?
+            && !records.contains(&record)
+        {
+            records.push(record);
+        }
+    }
+
+    let here = git::get_git_common_dir_in(Some(&cwd))?;
+    let mut stacks = Vec::new();
+    for record in records {
+        let mut members = Vec::new();
+        for member in record.live_members() {
+            let context = member.context(None, None)?;
+            let candidate = if same_path(&context.git_common_dir, &here) {
+                take(candidates, &member.handle)
+            } else {
+                let found = plan_in(&member.worktree, store, mux);
+                std::env::set_current_dir(&cwd).context("Failed to return to the directory")?;
+                take(&mut found?, &member.handle)
+            };
+            members.push(LostMember {
+                is_open: member.is_open(&context)?,
+                member: member.clone(),
+                context,
+                candidate,
+            });
+        }
+        let is_lost = members.iter().any(LostMember::is_lost);
+        if is_lost {
+            stacks.push(LostStack { record, members });
+        } else {
+            candidates.extend(members.into_iter().filter_map(|member| {
+                same_path(&member.context.git_common_dir, &here)
+                    .then_some(member.candidate)
+                    .flatten()
+            }));
+        }
+    }
+    candidates.sort_by(|a, b| a.handle.cmp(&b.handle));
+    Ok(stacks)
+}
+
+/// What there is to restore in the repository of `worktree`.
+fn plan_in(
+    worktree: &std::path::Path,
+    store: &StateStore,
+    mux: &dyn Multiplexer,
+) -> Result<Vec<ResurrectCandidate>> {
+    std::env::set_current_dir(worktree)
+        .with_context(|| format!("Could not change directory to '{}'", worktree.display()))?;
+    Ok(resurrect::plan(store, mux)?.candidates)
+}
+
+fn take(candidates: &mut Vec<ResurrectCandidate>, handle: &str) -> Option<ResurrectCandidate> {
+    let index = candidates
+        .iter()
+        .position(|candidate| candidate.handle == handle)?;
+    Some(candidates.remove(index))
+}
+
+impl LostStack {
+    /// The worktrees whose windows are to be opened.
+    pub fn count(&self) -> usize {
+        self.members.iter().filter(|member| !member.is_open).count()
+    }
+
+    pub fn print(&self) {
+        for member in &self.members {
+            println!(
+                "  {:<20} -> {} (stack '{}')",
+                member.label(),
+                if member.is_open {
+                    "skipping (already open)"
+                } else {
+                    "restoring"
+                },
+                self.record.feature
+            );
+        }
+    }
+
+    /// Open the windows that are closed.
+    pub fn restore(
+        &self,
+        store: &StateStore,
+        restored: &mut Vec<String>,
+        failed: &mut Vec<String>,
+    ) {
+        for member in self.members.iter().filter(|member| !member.is_open) {
+            match member.open(&self.record) {
+                Ok(()) => {
+                    if let Some(candidate) = &member.candidate
+                        && let Err(error) = store.consume_agent_sources(&candidate.stale_sources)
+                    {
+                        tracing::warn!(%error, "resurrect:exec failed to consume stale state");
+                    }
+                    restored.push(member.label());
+                }
+                Err(error) => {
+                    eprintln!("  Failed to restore '{}': {error:#}", member.label());
+                    failed.push(member.label());
+                }
+            }
+        }
+    }
+}
+
+impl LostMember {
+    fn is_lost(&self) -> bool {
+        !self.is_open
+            && self
+                .candidate
+                .as_ref()
+                .is_some_and(|candidate| matches!(candidate.action, ResurrectAction::Restore))
+    }
+
+    fn label(&self) -> String {
+        let repo = handle_of(&self.context.main_worktree_root).unwrap_or_default();
+        format!("{repo}/{}", self.member.handle)
+    }
+
+    fn open(&self, record: &StackRecord) -> Result<()> {
+        let mut options = SetupOptions::new(false, false, true);
+        options.mode = self.context.config.mode();
+        options.focus_window = false;
+        let mut agent = None;
+        if let Some(candidate) = &self.candidate {
+            options.mode = candidate.mode;
+            agent = candidate.agent.as_deref();
+        }
+        if self.candidate.is_some() || has_conversation(&self.member, &self.context) {
+            options.resume_mode = ResumeMode::Continue;
+        }
+        open_member(
+            record,
+            &self.member,
+            &self.context,
+            options,
+            false,
+            None,
+            None,
+            false,
+            agent,
+        )?;
+        Ok(())
+    }
+}

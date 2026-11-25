@@ -13,9 +13,12 @@ pub fn run(dry_run: bool) -> Result<()> {
     let mux = create_backend(detect_backend());
     let store = StateStore::new()?;
 
-    let plan = plan(&store, mux.as_ref())?;
+    let mut plan = plan(&store, mux.as_ref())?;
+    let stacks = crate::stack::resurrect::plan(&mut plan.candidates, &store, mux.as_ref())?;
+    let in_stacks: usize = stacks.iter().map(|stack| stack.count()).sum();
 
     if plan.candidates.is_empty()
+        && stacks.is_empty()
         && plan.remote.is_empty()
         && plan.forgotten_remote_sources.is_empty()
         && plan.unmatched_states == 0
@@ -39,6 +42,7 @@ pub fn run(dry_run: bool) -> Result<()> {
         };
         println!("  {:<20} -> {}", candidate.handle, status);
     }
+    stacks.iter().for_each(|stack| stack.print());
 
     // Remote workspaces come back as windows attached to agents that kept
     // running; an execution the remote reports ended has nothing to attach.
@@ -93,7 +97,7 @@ pub fn run(dry_run: bool) -> Result<()> {
         }
     }
 
-    if to_restore.is_empty() && remote_restore.is_empty() {
+    if to_restore.is_empty() && remote_restore.is_empty() && stacks.is_empty() {
         println!("\nNothing to restore.");
         return Ok(());
     }
@@ -101,7 +105,7 @@ pub fn run(dry_run: bool) -> Result<()> {
     if dry_run {
         println!(
             "\nDry run: would restore {} worktree(s)",
-            to_restore.len() + remote_restore.len()
+            to_restore.len() + remote_restore.len() + in_stacks
         );
         return Ok(());
     }
@@ -174,6 +178,10 @@ pub fn run(dry_run: bool) -> Result<()> {
                 failed.push(candidate.handle.clone());
             }
         }
+    }
+
+    for stack in &stacks {
+        stack.restore(&store, &mut restored, &mut failed);
     }
 
     for candidate in remote_restore {
