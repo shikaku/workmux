@@ -11,7 +11,7 @@ git branch.
 workmux rename [old-name] <new-name> [--branch]
 ```
 
-In a [stack](/guide/stacks/#renaming), all worktrees are renamed.
+In a [stack](/guide/stacks/#renaming), all worktrees are renamed; there is no way to rename one alone.
 
 ## Arguments
 
