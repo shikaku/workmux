@@ -150,7 +150,7 @@ Everything is checked first. Uncommitted changes in any worktree keep all of the
 
 ### Renaming
 
-`workmux rename` renames the directories and the windows of all worktrees, with `--branch` the branches too. The new name is that of the main worktree: the others keep their suffixes, and their windows are called `<new name>-<member>`. A window opened with a name of its own keeps it.
+`workmux rename` renames the directories and the windows of all worktrees, with `--branch` the branches too. The new name is that of the main worktree: the others keep their suffixes, and their windows are called `<new name>-<member>`. A window opened with a name of its own keeps it. There is no `--only`: a member's name follows that of the main worktree.
 
 Everything is checked first. When a worktree cannot be renamed after all, the others get their old names back. Agents and servers that are running have to be restarted: they keep the old path.
 
