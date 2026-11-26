@@ -1433,6 +1433,24 @@ class TestStackResurrect:
         assert "Restored 3 worktree(s)" in result.stdout
         assert_window_exists(agents.env, "wm-solo")
 
+    def test_broken_member_keeps_the_rest_restorable(
+        self, agents: Stack, workmux_exe_path: Path
+    ):
+        agents.run("add solo -b --only")
+        wait_for_window_ready(agents.env, "wm-solo")
+        mark_agent_state(agents.env, workmux_exe_path, "wm-solo", "done")
+        assert poll_until(lambda: len(list_agent_state_files(agents.env)) == 3)
+        broken = agents.worktree(agents.portal, "feat-x") / ".workmux.yaml"
+        broken.write_text("panes: [\n")
+        self.crash(agents)
+
+        result = agents.run("resurrect")
+
+        assert "Stack 'feat/x' skipped" in result.stderr
+        assert "Restored 2 worktree(s)" in result.stdout
+        assert_window_exists(agents.env, "wm-solo")
+        assert_window_exists(agents.env, "wm-feat-x")
+
 
 class Dashboard:
     """The real dashboard, on the Worktrees tab, in a window of its own."""

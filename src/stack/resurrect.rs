@@ -36,33 +36,26 @@ pub fn plan(
     let cwd = std::env::current_dir().context("Failed to get current directory")?;
     let mut records: Vec<StackRecord> = Vec::new();
     for candidate in candidates.iter() {
-        if let Some((record, _)) = find(&candidate.handle, &cwd)?
-            && !records.contains(&record)
-        {
-            records.push(record);
+        match find(&candidate.handle, &cwd) {
+            Ok(Some((record, _))) if !records.contains(&record) => records.push(record),
+            Ok(_) => {}
+            Err(error) => eprintln!("  Stack of '{}' skipped: {error:#}", candidate.handle),
         }
     }
 
     let here = git::get_git_common_dir_in(Some(&cwd))?;
     let mut stacks = Vec::new();
     for record in records {
-        let mut members = Vec::new();
-        for member in record.live_members() {
-            let context = member.context(None, None)?;
-            let candidate = if same_path(&context.git_common_dir, &here) {
-                take(candidates, &member.handle)
-            } else {
-                let found = plan_in(&member.worktree, store, mux);
+        // One broken member must not keep the rest of the repository down:
+        // its worktrees are then restored on their own.
+        let members = match plan_members(&record, candidates, &here, &cwd, store, mux) {
+            Ok(members) => members,
+            Err(error) => {
+                eprintln!("  Stack '{}' skipped: {error:#}", record.feature);
                 std::env::set_current_dir(&cwd).context("Failed to return to the directory")?;
-                take(&mut found?, &member.handle)
-            };
-            members.push(LostMember {
-                is_open: member.is_open(&context)?,
-                member: member.clone(),
-                context,
-                candidate,
-            });
-        }
+                continue;
+            }
+        };
         let is_lost = members.iter().any(LostMember::is_lost);
         if is_lost {
             stacks.push(LostStack { record, members });
@@ -76,6 +69,42 @@ pub fn plan(
     }
     candidates.sort_by(|a, b| a.handle.cmp(&b.handle));
     Ok(stacks)
+}
+
+/// The members of `record`, with the agents they lost. `candidates` gives up
+/// the worktrees of this repository only when every member could be read.
+fn plan_members(
+    record: &StackRecord,
+    candidates: &mut Vec<ResurrectCandidate>,
+    here: &std::path::Path,
+    cwd: &std::path::Path,
+    store: &StateStore,
+    mux: &dyn Multiplexer,
+) -> Result<Vec<LostMember>> {
+    let mut read = Vec::new();
+    for member in record.live_members() {
+        let context = member
+            .context(None, None)
+            .with_context(|| format!("worktree '{}'", member.worktree.display()))?;
+        let is_open = member.is_open(&context)?;
+        let elsewhere = if same_path(&context.git_common_dir, here) {
+            None
+        } else {
+            let found = plan_in(&member.worktree, store, mux);
+            std::env::set_current_dir(cwd).context("Failed to return to the directory")?;
+            Some(take(&mut found?, &member.handle))
+        };
+        read.push((member, context, is_open, elsewhere));
+    }
+    Ok(read
+        .into_iter()
+        .map(|(member, context, is_open, elsewhere)| LostMember {
+            candidate: elsewhere.unwrap_or_else(|| take(candidates, &member.handle)),
+            member: member.clone(),
+            context,
+            is_open,
+        })
+        .collect())
 }
 
 /// What there is to restore in the repository of `worktree`.
