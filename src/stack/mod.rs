@@ -10,6 +10,7 @@ mod config;
 pub mod dashboard;
 pub mod merge;
 pub mod open;
+pub mod rebase;
 mod record;
 pub mod rename;
 pub mod resurrect;

@@ -6,12 +6,20 @@ description: Rebase a worktree branch onto its base branch
 Rebases a worktree branch onto its saved base branch. If the branch does not have a saved local base branch, workmux rebases onto the configured main branch.
 
 ```bash
-workmux rebase [name]
+workmux rebase [name] [--only]
 ```
 
 ## Arguments
 
 - `[name]`: Optional worktree name or branch. If omitted, workmux detects the current worktree from the current directory.
+
+## Options
+
+| Flag     | Description                                                        |
+| -------- | ------------------------------------------------------------------ |
+| `--only` | In a [stack](/guide/stacks/#rebasing), rebase this worktree alone. |
+
+In a stack, every worktree is rebased onto its own base branch, see [Rebasing](/guide/stacks/#rebasing).
 
 ## What happens
 

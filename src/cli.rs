@@ -538,6 +538,10 @@ enum Commands {
         /// Worktree name or branch (defaults to current directory)
         #[arg(value_parser = WorktreeHandleParser::new())]
         name: Option<String>,
+
+        /// Rebase this worktree alone, not its whole stack
+        #[arg(long)]
+        only: bool,
     },
 
     /// Rename a worktree, its tmux window/session, and (optionally) its branch
@@ -1377,7 +1381,7 @@ pub fn run() -> Result<()> {
             notification,
             only,
         ),
-        Commands::Rebase { name } => command::rebase::run(name.as_deref()),
+        Commands::Rebase { name, only } => command::rebase::run(name.as_deref(), only),
         Commands::Remove {
             names,
             gone,

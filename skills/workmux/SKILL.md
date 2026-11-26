@@ -208,7 +208,7 @@ These take the flags and exit codes of `send`, `wait` and `capture` below.
 From outside the stack, add `--stack <feature>`, or `--stack
 <project>:<feature>` when several projects have the feature.
 
-**`open`, `close`, `merge` and `rm` act on the whole stack**, whichever
+**`open`, `close`, `merge`, `rebase` and `rm` act on the whole stack**, whichever
 member you name or run in: `workmux merge` merges every repository and then
 removes every worktree, including those other agents work in. Pass `--only`
 to act on one worktree. Do not merge or remove a stack on your own because

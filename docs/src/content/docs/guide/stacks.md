@@ -83,12 +83,13 @@ A sandboxed agent that runs `workmux add` gets the main project's worktree alone
 
 ## Working with a stack
 
-`open`, `close`, `merge` and `rm` act on every worktree of the stack, whichever of them you name and whichever repository you run in. `--only` acts on the named one:
+`open`, `close`, `merge`, `rebase` and `rm` act on every worktree of the stack, whichever of them you name and whichever repository you run in. `--only` acts on the named one:
 
 ```bash
 workmux close feat-x
 workmux open feat-x          # all windows, with the focus on the named worktree
 workmux merge feat-x         # each repository merges its own branch
+workmux rebase feat-x        # each repository rebases its own branch
 workmux rm feat-x
 workmux rm feat-x --only     # the rest stays a stack
 ```
@@ -140,6 +141,10 @@ The agents of a stack stand together under a header with the name of the main wo
 Each repository merges into its own base branch. A member that cannot be merged does not stop the others, a member without commits has nothing to merge, and a summary comes last. Nothing is removed until everything is merged: resolve the problem and run the command again. It skips what is merged already, including squash merges.
 
 `--into` needs the branch in every repository. `--only` merges one worktree and keeps it, unless `--cleanup` is passed.
+
+### Rebasing
+
+Each repository rebases its branch onto its own base branch. A member that cannot be rebased, because of a conflict, uncommitted changes or a rebase already in progress, does not stop the others, and a summary comes last. Resolve a conflict in that worktree with `git rebase --continue` and run the command again: members already on their base are left as they are. `--only` rebases one worktree.
 
 ### Removing
 
