@@ -145,8 +145,22 @@ fn select_attached_pane(
     only(processes.lines().filter_map(|line| {
         let mut fields = line.split_whitespace();
         let pid = fields.next()?.parse().ok()?;
-        let program = Path::new(fields.nth(1)?).file_name()?;
-        if program != "claude" || fields.next() != Some("attach") || fields.next() != Some(job) {
+        let args: Vec<&str> = fields.skip(1).take(4).collect();
+        fn name(arg: &str) -> Option<&str> {
+            Path::new(arg).file_name().and_then(|name| name.to_str())
+        }
+        // A native install, or an npm one run by its interpreter.
+        let rest = match args.as_slice() {
+            [program, rest @ ..] if name(program) == Some("claude") => rest,
+            [interpreter, program, rest @ ..]
+                if matches!(name(interpreter), Some("node" | "bun"))
+                    && name(program) == Some("claude") =>
+            {
+                rest
+            }
+            _ => return None,
+        };
+        if rest.first() != Some(&"attach") || rest.get(1) != Some(&job) {
             return None;
         }
         select_pane_for_process_ancestry(live_panes, &parents, pid)
@@ -158,6 +172,9 @@ fn only(mut values: impl Iterator<Item = String>) -> Option<String> {
     let first = values.next()?;
     values.all(|value| value == first).then_some(first)
 }
+
+/// A job file this young may belong to a hook whose agent is not stored yet.
+const JOB_FILE_GRACE: std::time::Duration = std::time::Duration::from_secs(60);
 
 /// Keep the session of the job whose status has just been written, and forget
 /// the jobs no stored agent belongs to any more.
@@ -187,7 +204,7 @@ fn remember_in(
     let agents = agents()?;
     for entry in std::fs::read_dir(dir)?.flatten() {
         // Dot files are another hook's unfinished writes.
-        if entry.file_name().as_encoded_bytes().starts_with(b".") {
+        if entry.file_name().as_encoded_bytes().starts_with(b".") || is_young(&entry) {
             continue;
         }
         let held = std::fs::read_to_string(entry.path()).is_ok_and(|session| {
@@ -200,6 +217,15 @@ fn remember_in(
         }
     }
     crate::util::write_atomic(&path, session_id.as_bytes())
+}
+
+fn is_young(entry: &std::fs::DirEntry) -> bool {
+    entry
+        .metadata()
+        .and_then(|metadata| metadata.modified())
+        .ok()
+        .and_then(|modified| modified.elapsed().ok())
+        .is_none_or(|age| age < JOB_FILE_GRACE)
 }
 
 #[cfg(test)]
@@ -299,6 +325,11 @@ mod tests {
             select("  201   200 sh -c x\n  202   201 /opt/bin/claude attach job1 --x\n"),
             Some("%2".to_string())
         );
+        assert_eq!(
+            select("  101   100 node /usr/local/bin/claude attach job1\n"),
+            Some("%1".to_string())
+        );
+        assert_eq!(select("  101   100 vim claude attach job1\n"), None);
         // Another job, other commands and a process outside every pane.
         assert_eq!(select("  101   100 claude attach job2\n"), None);
         assert_eq!(select("  101   100 claude\n  102 100 vim claude\n"), None);
@@ -322,8 +353,22 @@ mod tests {
         };
         let read = |job: &str| std::fs::read_to_string(jobs.join(job)).ok();
 
+        let age = |job: &str| {
+            let old = std::time::SystemTime::now() - JOB_FILE_GRACE * 2;
+            let file = std::fs::File::options()
+                .write(true)
+                .open(jobs.join(job))
+                .unwrap();
+            file.set_modified(old).unwrap();
+        };
+
+        remember_in(&jobs, "young", "lost", agents).unwrap();
         remember_in(&jobs, "gone", "lost", agents).unwrap();
+        age("gone");
         remember_in(&jobs, "kept", "held", agents).unwrap();
+        age("kept");
+        // Another hook may not have stored its agent yet.
+        assert_eq!(read("young").as_deref(), Some("lost"));
         assert_eq!(read("gone"), None);
         remember_in(&jobs, "job", "old", agents).unwrap();
         remember_in(&jobs, "job", "new", agents).unwrap();
