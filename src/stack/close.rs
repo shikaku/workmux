@@ -42,7 +42,8 @@ pub fn run(record: &StackRecord, quiet: bool) -> Result<()> {
     if !errors.is_empty() {
         bail!("Failed to close stack members:\n  {}", errors.join("\n  "));
     }
-    if closed == 0 {
+    // The dashboard is silent then, as upstream's is for one worktree.
+    if closed == 0 && !quiet {
         bail!("No window of the stack '{}' is open", record.feature);
     }
     Ok(())

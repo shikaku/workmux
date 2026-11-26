@@ -1611,7 +1611,8 @@ class TestStackDashboard:
             lambda: "wm-feat-x-portal" not in stack.env.list_windows(), timeout=10
         )
         dashboard.press("c")
-        dashboard.wait("No window of the stack")
+        # Nothing is open: silence, as for a worktree outside stacks.
+        assert not poll_until(lambda: "No window" in dashboard.screen(), timeout=2)
 
         dashboard.press("Enter")
         for window in ("wm-feat-x", "wm-feat-x-portal"):
