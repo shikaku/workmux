@@ -550,14 +550,19 @@ class TestStackRemove:
         run_in_window(stack, window, stack.worktree(repo, "feat-x"), "rm")
 
         assert poll_until(
-            lambda: not any(
-                stack.worktree(r, "feat-x").exists() for r in (stack.shop, stack.portal)
+            lambda: (
+                not any(
+                    stack.worktree(r, "feat-x").exists()
+                    for r in (stack.shop, stack.portal)
+                )
             ),
             timeout=10,
         )
         assert poll_until(
-            lambda: "feat/x"
-            not in stack.branches(stack.shop) | stack.branches(stack.portal),
+            lambda: (
+                "feat/x"
+                not in stack.branches(stack.shop) | stack.branches(stack.portal)
+            ),
             timeout=10,
         )
         assert_window_not_exists(stack.env, "wm-feat-x")
@@ -1154,8 +1159,11 @@ class TestStackMerge:
         run_in_window(stack, "wm-feat-x", stack.worktree(stack.shop, "feat-x"), "merge")
 
         assert poll_until(
-            lambda: not any(
-                stack.worktree(r, "feat-x").exists() for r in (stack.shop, stack.portal)
+            lambda: (
+                not any(
+                    stack.worktree(r, "feat-x").exists()
+                    for r in (stack.shop, stack.portal)
+                )
             ),
             timeout=15,
         )
@@ -1259,9 +1267,7 @@ class TestStackInfo:
 
         assert "main, portal" in result.stdout
         assert "one" not in result.stdout.split()
-        stacks = json.loads(
-            stack.run("stack ls --json", cwd=stack.env.tmp_path).stdout
-        )
+        stacks = json.loads(stack.run("stack ls --json", cwd=stack.env.tmp_path).stdout)
         assert [s["feature"] for s in stacks] == ["two"]
 
     def test_list_shows_the_place_in_the_stack(self, stack: Stack):
@@ -1345,7 +1351,8 @@ class TestStackAgents:
         for window in AGENT_WINDOWS:
             stabilize_tmux_pane(agents.env, window)
         result = agents.run(
-            "stack wait main portal portal --timeout 20", cwd=agents.worktree(agents.shop, "feat-x")
+            "stack wait main portal portal --timeout 20",
+            cwd=agents.worktree(agents.shop, "feat-x"),
         )
         assert "main: done" in result.stderr
         assert "portal: done" in result.stderr
@@ -1452,6 +1459,71 @@ class TestStackResurrect:
         assert_window_exists(agents.env, "wm-feat-x")
 
 
+class TestStackRebase:
+    def setup_stack(self, stack: Stack) -> tuple[Path, Path]:
+        stack.run("add feat/x -b")
+        shop = stack.worktree(stack.shop, "feat-x")
+        portal = stack.worktree(stack.portal, "feat-x")
+        for worktree, repo in ((shop, stack.shop), (portal, stack.portal)):
+            commit(stack, worktree, f"feature-{repo.name}")
+            commit(stack, repo, f"base-{repo.name}")
+        return shop, portal
+
+    def test_rebases_every_worktree(self, stack: Stack):
+        shop, portal = self.setup_stack(stack)
+
+        result = stack.run("rebase feat-x")
+
+        assert (shop / "base-shop").exists()
+        assert (portal / "base-portal").exists()
+        assert "main: rebased onto 'main'" in result.stdout
+        assert "portal: rebased onto 'main'" in result.stdout
+        result = stack.run("rebase feat-x", cwd=portal)
+        assert "main: already on 'main'" in result.stdout
+        assert "portal: already on 'main'" in result.stdout
+
+    def test_conflict_leaves_the_others_rebased_until_the_rerun(self, stack: Stack):
+        shop, portal = self.setup_stack(stack)
+        commit(stack, portal, "both", "feature")
+        commit(stack, stack.portal, "both", "main")
+
+        result = stack.run("rebase feat-x", expect_fail=True)
+
+        assert (shop / "base-shop").exists()
+        assert "main: rebased onto 'main'" in result.stdout
+        assert "Rebase stopped on a conflict" in result.stderr
+        assert "Not rebased: portal" in result.stderr
+
+        result = stack.run("rebase feat-x", expect_fail=True)
+        assert "A rebase is in progress" in result.stderr
+        (portal / "both").write_text("resolved")
+        stack.git(portal, "add", "both")
+        stack.git(portal, "-c", "core.editor=true", "rebase", "--continue")
+
+        result = stack.run("rebase feat-x")
+        assert "main: already on 'main'" in result.stdout
+        assert "portal: already on 'main'" in result.stdout
+        assert (portal / "base-portal").exists()
+
+    def test_uncommitted_changes_stop_only_their_worktree(self, stack: Stack):
+        shop, portal = self.setup_stack(stack)
+        (portal / "feature-portal").write_text("changed")
+
+        result = stack.run("rebase feat-x", expect_fail=True)
+
+        assert (shop / "base-shop").exists()
+        assert not (portal / "base-portal").exists()
+        assert "Not rebased: portal" in result.stderr
+
+    def test_only_rebases_one(self, stack: Stack):
+        shop, portal = self.setup_stack(stack)
+
+        stack.run("rebase feat-x --only")
+
+        assert (shop / "base-shop").exists()
+        assert not (portal / "base-portal").exists()
+
+
 class Dashboard:
     """The real dashboard, on the Worktrees tab, in a window of its own."""
 
@@ -1531,8 +1603,10 @@ class TestStackDashboard:
         dashboard.press("y")
 
         assert poll_until(
-            lambda: not stack.worktree(stack.portal, "feat-x").exists()
-            and not stack.worktree(stack.shop, "feat-x").exists(),
+            lambda: (
+                not stack.worktree(stack.portal, "feat-x").exists()
+                and not stack.worktree(stack.shop, "feat-x").exists()
+            ),
             timeout=10,
         )
         assert poll_until(
@@ -1564,8 +1638,10 @@ class TestStackDashboard:
         dashboard.wait("Branches will be kept")
         dashboard.press("y")
         assert poll_until(
-            lambda: not stack.worktree(stack.portal, "feat-x").exists()
-            and not stack.worktree(stack.shop, "feat-x").exists(),
+            lambda: (
+                not stack.worktree(stack.portal, "feat-x").exists()
+                and not stack.worktree(stack.shop, "feat-x").exists()
+            ),
             timeout=10,
         )
         for repo in (stack.shop, stack.portal):
@@ -1742,6 +1818,15 @@ class TestStackSandbox:
         assert not stack.worktree(stack.shop, "feat-x").exists()
         assert not (stack.portal / "from-portal").exists()
         assert stack.worktree(stack.portal, "feat-x").exists()
+
+    def test_rebase_acts_on_one_worktree(self, stack: Stack, frozen: dict[str, str]):
+        for repo in (stack.shop, stack.portal):
+            commit(stack, repo, f"base-{repo.name}")
+
+        stack.run("rebase -- feat-x", pre_run_env=frozen)
+
+        assert (stack.worktree(stack.shop, "feat-x") / "base-shop").exists()
+        assert not (stack.worktree(stack.portal, "feat-x") / "base-portal").exists()
 
     def test_add_creates_one_worktree(self, stack: Stack, frozen: dict[str, str]):
         stack.run("add other -b", pre_run_env=frozen)

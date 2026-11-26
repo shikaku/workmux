@@ -2,11 +2,16 @@ use anyhow::{Context, Result, anyhow};
 
 use crate::{config, git};
 
-pub fn run(name: Option<&str>) -> Result<()> {
+pub fn run(name: Option<&str>, only: bool) -> Result<()> {
     let name_to_rebase = super::resolve_name(name)?;
     let config = config::Config::load(None)?;
     if let Some(record) = crate::remote::cache::find_here(&name_to_rebase) {
         return crate::remote::homecoming::rebase(&config, record);
+    }
+    if !only
+        && let Some((record, _)) = crate::stack::find(&name_to_rebase, &std::env::current_dir()?)?
+    {
+        return crate::stack::rebase::run(&record);
     }
 
     let (worktree_path, branch_to_rebase) = git::find_worktree(&name_to_rebase).map_err(|_| {
