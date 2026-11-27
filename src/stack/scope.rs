@@ -23,7 +23,8 @@ pub fn find(name: &str, workdir: &Path) -> Result<Option<(StackRecord, StackMemb
 
 /// The stack of the worktree at `worktree`, and that worktree's entry in it.
 ///
-/// A sandboxed agent's command acts on its own worktree alone.
+/// A sandboxed agent's command acts on its own worktree alone: the host
+/// handles it with a frozen config, and the guest has no stack records.
 pub fn find_by_path(worktree: &Path) -> Result<Option<(StackRecord, StackMemberRecord)>> {
     lookup(worktree, true)
 }
@@ -34,7 +35,10 @@ pub fn find_by_path_quiet(worktree: &Path) -> Result<Option<(StackRecord, StackM
 }
 
 fn lookup(worktree: &Path, warn: bool) -> Result<Option<(StackRecord, StackMemberRecord)>> {
-    if std::env::var_os(crate::frozen_config::FROZEN_CONFIG_ENV).is_some() || !worktree.exists() {
+    if std::env::var_os(crate::frozen_config::FROZEN_CONFIG_ENV).is_some()
+        || crate::sandbox::guest::is_sandbox_guest()
+        || !worktree.exists()
+    {
         return Ok(None);
     }
     let Some(record) = StackRecord::of_worktree(&handle_of(worktree)?, worktree, warn)? else {
