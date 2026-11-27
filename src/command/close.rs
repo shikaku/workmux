@@ -219,7 +219,7 @@ pub fn close_worktree(
     }
 
     // Stop any running containers for this worktree before killing the target.
-    sandbox::stop_containers_for_handle(resolved_handle);
+    sandbox::stop_containers_for_handle(resolved_handle, worktree_path);
 
     if is_current_target {
         let delay = std::time::Duration::from_millis(100);
