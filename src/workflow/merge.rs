@@ -412,6 +412,10 @@ fn finish(
         });
     }
 
+    // Fork: stop the worktree's containers, as `remove` does: killing the
+    // window does not stop them.
+    crate::sandbox::stop_containers_for_handle(handle, &worktree_path);
+
     // Always force cleanup after a successful merge
     info!(branch = %branch_to_merge, "merge:cleanup start");
     let cleanup_result = match cleanup::cleanup(
