@@ -226,7 +226,12 @@ pub fn rename(
                     0
                 });
             if new_handle != old_handle
-                && let Err(e) = store.migrate_container_handle(&old_handle, &new_handle)
+                && let Err(e) = store.migrate_container_handle(
+                    &old_handle,
+                    &new_handle,
+                    &old_canonical,
+                    &new_path,
+                )
             {
                 warn!(error = %e, "rename:failed to migrate container markers");
             }

@@ -1140,16 +1140,22 @@ impl StateStore {
     ///
     /// Creates a marker file at `containers/<handle>/<container_name>` with the
     /// runtime's serde name as content for cleanup correctness.
+    /// The worktree's path follows on a second line, since worktrees of
+    /// different repositories share a handle (a stack always does).
     pub fn register_container(
         &self,
         handle: &str,
         container_name: &str,
         runtime: &SandboxRuntime,
+        worktree: &Path,
     ) -> Result<()> {
         let dir = self.containers_dir().join(handle);
         fs::create_dir_all(&dir).context("Failed to create container state directory")?;
-        fs::write(dir.join(container_name), runtime.serde_name())
-            .context("Failed to write container marker")?;
+        let worktree = worktree
+            .canonicalize()
+            .unwrap_or_else(|_| worktree.to_path_buf());
+        let content = format!("{}\n{}", runtime.serde_name(), worktree.display());
+        fs::write(dir.join(container_name), content).context("Failed to write container marker")?;
         Ok(())
     }
 
@@ -1172,7 +1178,30 @@ impl StateStore {
     ///
     /// Returns container names paired with their stored runtime. For backwards
     /// compatibility with empty marker files (pre-runtime-storage), defaults to Docker.
+    /// The commands use `list_containers_of`.
+    #[cfg(test)]
     pub fn list_containers(&self, handle: &str) -> Vec<(String, SandboxRuntime)> {
+        self.container_markers(handle)
+            .into_iter()
+            .map(|(name, runtime, _)| (name, runtime))
+            .collect()
+    }
+
+    /// The registered containers of the worktree at `worktree`; a marker
+    /// written before markers named their worktree belongs to any.
+    pub fn list_containers_of(
+        &self,
+        handle: &str,
+        worktree: &Path,
+    ) -> Vec<(String, SandboxRuntime)> {
+        self.container_markers(handle)
+            .into_iter()
+            .filter(|(_, _, path)| marker_belongs_to(path.as_deref(), worktree))
+            .map(|(name, runtime, _)| (name, runtime))
+            .collect()
+    }
+
+    fn container_markers(&self, handle: &str) -> Vec<(String, SandboxRuntime, Option<PathBuf>)> {
         let dir = self.containers_dir().join(handle);
         if !dir.exists() {
             return Vec::new();
@@ -1187,39 +1216,55 @@ impl StateStore {
                 if name.starts_with('.') {
                     return None;
                 }
-                let runtime = fs::read_to_string(entry.path())
-                    .ok()
-                    .and_then(|content| SandboxRuntime::from_serde_name(content.trim()))
+                let content = fs::read_to_string(entry.path()).unwrap_or_default();
+                let mut lines = content.lines();
+                let runtime = lines
+                    .next()
+                    .and_then(|line| SandboxRuntime::from_serde_name(line.trim()))
                     .unwrap_or_default();
-                Some((name, runtime))
+                let worktree = lines
+                    .next()
+                    .filter(|line| !line.is_empty())
+                    .map(PathBuf::from);
+                Some((name, runtime, worktree))
             })
             .collect()
     }
 
-    /// Rename the container markers directory from `<old_handle>` to `<new_handle>`.
+    /// Move the container markers of the worktree `old_worktree` from
+    /// `<old_handle>` to `<new_handle>`, now that it is at `new_worktree`.
     ///
-    /// No-op if the old directory doesn't exist. Returns an error if the
-    /// destination directory already exists (would clobber state).
-    pub fn migrate_container_handle(&self, old_handle: &str, new_handle: &str) -> Result<()> {
+    /// No-op if the old directory doesn't exist. Returns an error if a marker
+    /// of the same name exists at the destination (would clobber state).
+    /// Moves one worktree's markers, not the directory, since worktrees
+    /// of different repositories share a handle.
+    pub fn migrate_container_handle(
+        &self,
+        old_handle: &str,
+        new_handle: &str,
+        old_worktree: &Path,
+        new_worktree: &Path,
+    ) -> Result<()> {
         if old_handle == new_handle {
             return Ok(());
         }
         let old = self.containers_dir().join(old_handle);
-        if !old.exists() {
-            return Ok(());
-        }
         let new = self.containers_dir().join(new_handle);
-        if new.exists() {
-            return Err(anyhow::anyhow!(
-                "Container state directory already exists: {}",
-                new.display()
-            ));
+        for (name, runtime, path) in self.container_markers(old_handle) {
+            if !marker_belongs_to(path.as_deref(), old_worktree) {
+                continue;
+            }
+            if new.join(&name).exists() {
+                return Err(anyhow::anyhow!(
+                    "Container marker already exists: {}",
+                    new.join(&name).display()
+                ));
+            }
+            self.register_container(new_handle, &name, &runtime, new_worktree)
+                .context("Failed to move container marker")?;
+            let _ = fs::remove_file(old.join(&name));
         }
-        if let Some(parent) = new.parent() {
-            fs::create_dir_all(parent)
-                .context("Failed to create container state parent directory")?;
-        }
-        fs::rename(&old, &new).context("Failed to rename container state directory")?;
+        let _ = fs::remove_dir(&old);
         Ok(())
     }
 
@@ -1742,6 +1787,17 @@ fn read_agent_file(path: &Path) -> Result<Option<AgentState>> {
     }
 }
 
+/// Whether a container marker naming `marker` (`None`: an old marker that
+/// names no worktree) belongs to the worktree at `worktree`.
+fn marker_belongs_to(marker: Option<&Path>, worktree: &Path) -> bool {
+    marker.is_none_or(|marker| {
+        marker == worktree
+            || worktree
+                .canonicalize()
+                .is_ok_and(|worktree| marker == worktree)
+    })
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -2229,7 +2285,12 @@ mod tests {
     fn test_register_container_stores_runtime() {
         let (store, _dir) = test_store();
         store
-            .register_container("handle", "container-1", &SandboxRuntime::AppleContainer)
+            .register_container(
+                "handle",
+                "container-1",
+                &SandboxRuntime::AppleContainer,
+                Path::new("/w"),
+            )
             .unwrap();
 
         let containers = store.list_containers("handle");
@@ -2248,7 +2309,9 @@ mod tests {
             SandboxRuntime::AppleContainer,
         ] {
             let name = format!("container-{}", runtime.binary_name());
-            store.register_container("handle", &name, &runtime).unwrap();
+            store
+                .register_container("handle", &name, &runtime, Path::new("/w"))
+                .unwrap();
         }
 
         let containers = store.list_containers("handle");
@@ -2383,15 +2446,15 @@ mod tests {
     fn test_migrate_container_handle_renames_directory() {
         let (store, _dir) = test_store();
         store
-            .register_container("old-handle", "c1", &SandboxRuntime::Docker)
+            .register_container("old-handle", "c1", &SandboxRuntime::Docker, Path::new("/w"))
             .unwrap();
 
         store
-            .migrate_container_handle("old-handle", "new-handle")
+            .migrate_container_handle("old-handle", "new-handle", Path::new("/w"), Path::new("/n"))
             .unwrap();
 
         assert!(store.list_containers("old-handle").is_empty());
-        let containers = store.list_containers("new-handle");
+        let containers = store.list_containers_of("new-handle", Path::new("/n"));
         assert_eq!(containers.len(), 1);
         assert_eq!(containers[0].0, "c1");
     }
@@ -2401,8 +2464,85 @@ mod tests {
         let (store, _dir) = test_store();
         // Should not error out when the old handle has no containers dir
         store
-            .migrate_container_handle("nonexistent", "anything")
+            .migrate_container_handle("nonexistent", "anything", Path::new("/w"), Path::new("/n"))
             .unwrap();
+    }
+
+    #[test]
+    fn containers_of_a_handle_shared_by_two_worktrees_stay_apart() {
+        let (store, _dir) = test_store();
+        let docker = SandboxRuntime::Docker;
+        store
+            .register_container(
+                "feat",
+                "app-1",
+                &docker,
+                Path::new("/r/app__worktrees/feat"),
+            )
+            .unwrap();
+        store
+            .register_container(
+                "feat",
+                "lib-1",
+                &docker,
+                Path::new("/r/lib__worktrees/feat"),
+            )
+            .unwrap();
+
+        let names = |containers: Vec<(String, SandboxRuntime)>| -> Vec<String> {
+            containers.into_iter().map(|(name, _)| name).collect()
+        };
+        let lib = Path::new("/r/lib__worktrees/feat");
+        assert_eq!(names(store.list_containers_of("feat", lib)), ["lib-1"]);
+        assert_eq!(store.list_containers("feat").len(), 2);
+
+        store
+            .migrate_container_handle("feat", "bar", lib, Path::new("/r/lib__worktrees/bar"))
+            .unwrap();
+        let app = Path::new("/r/app__worktrees/feat");
+        assert_eq!(names(store.list_containers_of("feat", app)), ["app-1"]);
+        assert!(store.list_containers_of("feat", lib).is_empty());
+        assert_eq!(
+            names(store.list_containers_of("bar", Path::new("/r/lib__worktrees/bar"))),
+            ["lib-1"]
+        );
+        assert!(store.list_containers_of("bar", app).is_empty());
+    }
+
+    #[test]
+    fn a_marker_that_names_no_worktree_belongs_to_any() {
+        let (store, dir) = test_store();
+        let container_dir = dir.path().join("containers").join("handle");
+        fs::create_dir_all(&container_dir).unwrap();
+        fs::write(container_dir.join("old-container"), "podman").unwrap();
+
+        let containers = store.list_containers_of("handle", Path::new("/anywhere"));
+        assert_eq!(
+            containers,
+            [("old-container".to_string(), SandboxRuntime::Podman)]
+        );
+        store
+            .migrate_container_handle("handle", "new", Path::new("/a"), Path::new("/b"))
+            .unwrap();
+        assert_eq!(store.list_containers_of("new", Path::new("/b")).len(), 1);
+        assert!(!container_dir.exists());
+    }
+
+    #[test]
+    fn migrating_onto_an_existing_marker_fails() {
+        let (store, _dir) = test_store();
+        let docker = SandboxRuntime::Docker;
+        store
+            .register_container("old", "c1", &docker, Path::new("/a"))
+            .unwrap();
+        store
+            .register_container("new", "c1", &docker, Path::new("/b"))
+            .unwrap();
+        assert!(
+            store
+                .migrate_container_handle("old", "new", Path::new("/a"), Path::new("/b"))
+                .is_err()
+        );
     }
 
     #[test]

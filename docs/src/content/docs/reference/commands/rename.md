@@ -30,7 +30,7 @@ In a [stack](/guide/stacks/#renaming), all worktrees are renamed; there is no wa
 2. The tmux window or session (matching duplicates like `wm-feature-2` are renamed preserving their `-N` suffix)
 3. `workmux.worktree.<handle>.*` git config entries (e.g. the stored window/session mode)
 4. Agent state files in `$XDG_STATE_HOME/workmux/agents/*.json` (updates `workdir`, `window_name`, `session_name`)
-5. Sandbox container marker directory, if present
+5. The sandbox container markers of the worktree, if present
 6. The local git branch, only when `--branch` is passed
 
 ## Examples

@@ -1338,14 +1338,16 @@ pub fn wrap_for_container(
 /// Uses the state store to find registered containers instead of running
 /// `docker ps`. This avoids spawning docker commands for users who don't
 /// use containers.
-pub fn stop_containers_for_handle(handle: &str) {
+/// Only those of the worktree at `worktree`, as worktrees of different
+/// repositories share a handle.
+pub fn stop_containers_for_handle(handle: &str, worktree: &Path) {
     // Check state store for registered containers
     let store = match StateStore::new() {
         Ok(s) => s,
         Err(_) => return,
     };
 
-    let containers = store.list_containers(handle);
+    let containers = store.list_containers_of(handle, worktree);
     if containers.is_empty() {
         return;
     }

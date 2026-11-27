@@ -314,7 +314,12 @@ impl Step {
         };
         let migrated = StateStore::new().and_then(|store| {
             store.migrate_worktree_paths(&self.old_path, &self.new_path, old_full, new_full)?;
-            store.migrate_container_handle(&self.old_handle, &self.new_handle)
+            store.migrate_container_handle(
+                &self.old_handle,
+                &self.new_handle,
+                &self.old_path,
+                &self.new_path,
+            )
         });
         if let Err(error) = migrated {
             eprintln!(

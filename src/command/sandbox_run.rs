@@ -501,7 +501,7 @@ fn run_container(
 
     // Register container in state store so cleanup can find it without docker ps
     if let Ok(store) = StateStore::new()
-        && let Err(e) = store.register_container(&handle, &container_name, &runtime)
+        && let Err(e) = store.register_container(&handle, &container_name, &runtime, worktree_root)
     {
         warn!(error = %e, "failed to register container state");
     }

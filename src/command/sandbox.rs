@@ -967,7 +967,7 @@ fn run_shell_container(exec: bool, command: Vec<String>, config: &Config) -> Res
         // --exec attaches to an existing container which already has iptables
         // rules and proxy env vars in place -- no additional proxy needed.
         let store = StateStore::new().context("Failed to access state store")?;
-        let containers = store.list_containers(handle);
+        let containers = store.list_containers_of(handle, &worktree_root);
 
         if containers.is_empty() {
             bail!(
