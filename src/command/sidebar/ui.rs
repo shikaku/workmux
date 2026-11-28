@@ -1097,7 +1097,26 @@ fn stack_line(app: &SidebarApp, label: &str, agents: &[usize], width: usize) -> 
         0,
         Span::styled(icon, Style::default().fg(app.palette.dimmed)),
     );
+    // A stack whose agents all sleep reads as one of their rows.
+    if stack_is_stale(app, agents) {
+        for span in &mut spans {
+            span.style = span
+                .style
+                .fg(app.palette.dimmed)
+                .add_modifier(Modifier::DIM);
+        }
+    }
     Line::from(spans)
+}
+
+/// Whether every agent of a stack is drawn stale.
+fn stack_is_stale(app: &SidebarApp, agents: &[usize]) -> bool {
+    app.dim_stale
+        && agents.iter().all(|idx| {
+            app.agents
+                .get(*idx)
+                .is_some_and(|agent| app.stale_pane_ids.contains(&agent.pane_id))
+        })
 }
 
 /// A stack's header opens the tile its members continue. The stripe has
@@ -1589,8 +1608,18 @@ fn render_tile_list(f: &mut Frame, app: &mut SidebarApp, area: Rect) {
                     ));
                 }
                 SidebarRow::Stack { label, agents } => {
+                    // A run of collapsed rows reads as one block, a stale
+                    // stack's included.
+                    let collapsed = agents.iter().all(|idx| {
+                        app.agents
+                            .get(*idx)
+                            .is_some_and(|agent| app.renders_collapsed(agent))
+                    });
                     let mut lines = Vec::new();
-                    if row_idx > 0 && matches!(app.rows[row_idx - 1], SidebarRow::Agent(_)) {
+                    if row_idx > 0
+                        && let SidebarRow::Agent(prev) = app.rows[row_idx - 1]
+                        && !(collapsed && app.renders_collapsed(&app.agents[prev]))
+                    {
                         lines.push(tile_divider(app, sep_width));
                     }
                     lines.push(stack_tile_line(app, label, agents, &setup, sep_width));
@@ -2486,6 +2515,49 @@ mod tests {
             assert_eq!(colors[0], colors[urgent], "{statuses:?}");
             assert_ne!(colors[1], colors[2], "{statuses:?}");
         }
+    }
+
+    #[test]
+    fn a_stack_whose_agents_all_sleep_is_drawn_like_their_rows() {
+        let draw = |live: Option<AgentStatus>| {
+            let mut app = stack_app(SidebarLayoutMode::Tiles);
+            app.collapse_stale = true;
+            app.dim_stale = true;
+            for idx in [0, 1, 2] {
+                app.agents[idx].status = None;
+            }
+            app.agents[2].status = live;
+            app.refresh_stale_pane_ids();
+            app.toggle_group("api");
+            app.rebuild_rows();
+            let mut terminal = Terminal::new(TestBackend::new(30, 14)).unwrap();
+            terminal.draw(|f| render_sidebar(f, &mut app)).unwrap();
+            let buffer = terminal.backend().buffer().clone();
+            let lines: Vec<_> = (0..14)
+                .map(|y| buffer_row(&buffer, y).trim_end().to_string())
+                .collect();
+            (app, buffer, lines)
+        };
+
+        // The header is dimmed, name and count, and no divider splits the
+        // run of collapsed rows it continues.
+        let (app, buffer, lines) = draw(None);
+        assert!(lines[1].ends_with("auth-refresh"), "{lines:?}");
+        assert!(lines[2].starts_with("▌ ≡  feat-tax ") && lines[2].ends_with(" 2"));
+        for x in [5, 28] {
+            assert_eq!(buffer[(x, 2)].fg, app.palette.dimmed);
+            assert!(buffer[(x, 2)].modifier.contains(Modifier::DIM));
+        }
+
+        // One live member keeps the header bright; the stack leads its group.
+        let (app, buffer, lines) = draw(Some(AgentStatus::Working));
+        let header = lines
+            .iter()
+            .position(|line| line.contains("feat-tax"))
+            .unwrap();
+        assert_eq!(header, 1, "{lines:?}");
+        assert_eq!(buffer[(5, header as u16)].fg, app.palette.text);
+        assert!(!buffer[(5, header as u16)].modifier.contains(Modifier::DIM));
     }
 
     #[test]
