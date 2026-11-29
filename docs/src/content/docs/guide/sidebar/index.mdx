@@ -256,8 +256,9 @@ when two or more of its members have agents in the group:
 ▌ ⚡ fix-auth
 ```
 
-The header shows the name of the main worktree's window, and is drawn with the
-`header` template in the color of the agents' names. Its stripe has the color of
+The header shows the name of the main worktree's window and the number of its
+agents, in the color of the agents' names. It has a fixed template of its own:
+what you add to the group `header` template does not reach it. Its stripe has the color of
 the most urgent member: waiting, done, then working. Under it `{primary}` is the
 name of the member, of the project for the main worktree, which comes first. The
 stack takes the place of its topmost agent.
@@ -267,7 +268,8 @@ its first member with an agent. While grouped by session, every agent stays in
 its session. A flat list has the headers too, and the top bar only the order.
 
 A stack's stale agents stay in place, as one line each, until all its agents in
-the group are stale. Then they fold together.
+the group are stale. Then they fold together, and the header is dimmed like
+their rows.
 
 ### Grouped templates
 

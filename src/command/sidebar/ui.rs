@@ -1074,7 +1074,6 @@ const GROUP_LABEL_INDENT: &str = "  ";
 /// Without the band, the color and the bold of a group's, so that it does not
 /// read as the start of another group.
 fn stack_line(app: &SidebarApp, label: &str, agents: &[usize], width: usize) -> Line<'static> {
-    let members = agents.iter().filter_map(|idx| app.agents.get(*idx));
     let icon = if crate::nerdfont::is_enabled() {
         "\u{f0328}  " // nf-md-layers
     } else {
@@ -1082,9 +1081,10 @@ fn stack_line(app: &SidebarApp, label: &str, agents: &[usize], width: usize) -> 
     };
     let mut spans = header_spans(
         app,
+        &STACK_HEADER,
         label,
         agents.len(),
-        || status_counts(app, members),
+        Vec::new,
         width.saturating_sub(display_width(icon)),
     );
     for span in &mut spans {
@@ -1108,6 +1108,14 @@ fn stack_line(app: &SidebarApp, label: &str, agents: &[usize], width: usize) -> 
     }
     Line::from(spans)
 }
+
+/// A stack's header has a template of its own. A stack is a tile within
+/// a group, so what the user adds to the group header (a prefix, a color, the
+/// status tally) is not its.
+static STACK_HEADER: std::sync::LazyLock<Vec<Token>> = std::sync::LazyLock::new(|| {
+    super::template::parser::parse_line("{group} {fill} {group_count}")
+        .expect("the stack header template parses")
+});
 
 /// Whether every agent of a stack is drawn stale.
 fn stack_is_stale(app: &SidebarApp, agents: &[usize]) -> bool {
@@ -1166,19 +1174,25 @@ fn group_header_spans(
     count: usize,
     width: usize,
 ) -> Vec<Span<'static>> {
-    header_spans(app, label, count, || group_status_counts(app, label), width)
+    header_spans(
+        app,
+        &app.templates.group_header,
+        label,
+        count,
+        || group_status_counts(app, label),
+        width,
+    )
 }
 
 fn header_spans(
     app: &SidebarApp,
+    template: &[Token],
     label: &str,
     count: usize,
     statuses: impl FnOnce() -> Vec<GroupStatusCount>,
     width: usize,
 ) -> Vec<Span<'static>> {
-    let statuses = if app
-        .templates
-        .group_header
+    let statuses = if template
         .iter()
         .any(|token| matches!(token, Token::Field(TokenId::GroupStatus)))
     {
@@ -1192,7 +1206,7 @@ fn header_spans(
         statuses,
         palette: &app.palette,
     };
-    render_line(&ctx, &app.templates.group_header, width)
+    render_line(&ctx, template, width)
 }
 
 /// Tally the statuses of a group's agents, most urgent first, so a header can
@@ -2486,6 +2500,27 @@ mod tests {
         assert!(buffer[(2, 0)].modifier.contains(Modifier::BOLD));
         assert!(!buffer[(5, 4)].modifier.contains(Modifier::BOLD));
         assert_ne!(buffer[(5, 4)].bg, group_band_bg(&app.palette));
+    }
+
+    #[test]
+    fn the_group_header_template_leaves_a_stack_header_alone() {
+        let mut app = stack_app(SidebarLayoutMode::Tiles);
+        app.templates.group_header = super::super::template::parser::parse_line(
+            "+ #[fg=#ff0000]{group} {fill} {group_status} {group_count}",
+        )
+        .unwrap();
+        let mut terminal = Terminal::new(TestBackend::new(30, 14)).unwrap();
+        terminal.draw(|f| render_sidebar(f, &mut app)).unwrap();
+        let buffer = terminal.backend().buffer();
+        let lines: Vec<_> = (0..14)
+            .map(|y| buffer_row(buffer, y).trim_end().to_string())
+            .collect();
+        assert!(lines[0].starts_with("  + api "), "{lines:?}");
+        assert_eq!(buffer[(4, 0)].fg, Color::Rgb(255, 0, 0));
+        // The stack header is the one it always was: name, then the count.
+        assert!(lines[4].starts_with("▌ ≡  feat-tax ") && lines[4].ends_with(" 2"));
+        assert!(!lines[4].contains('+'), "{lines:?}");
+        assert_eq!(buffer[(5, 4)].fg, app.palette.text);
     }
 
     #[test]
