@@ -949,7 +949,6 @@ impl SidebarApp {
                 .host_agent_idx
                 .filter(|idx| !expanded && group.contains(idx) && stale[*idx]);
             pinned_agents.extend(pinned);
-            let folded = hidden - usize::from(pinned.is_some());
             groups.push((rows.len(), hidden == count));
 
             if hidden == count {
@@ -969,10 +968,13 @@ impl SidebarApp {
                     count,
                 });
                 rows.extend(self.agent_rows(group.clone().filter(|idx| !stale[*idx])));
-                if folded > 0 {
+                // Fork: the toggle stays while the host agent is the only stale
+                // one, or the group could not be unfolded again from its window;
+                // it counts every stale agent, the host one too.
+                if hidden > 0 {
                     rows.push(SidebarRow::StaleTail {
                         group: label,
-                        count: folded,
+                        count: hidden,
                         expanded,
                     });
                 }
@@ -3039,7 +3041,7 @@ mod grouping_tests {
         app.host_agent_idx = Some(1);
         app.rebuild_rows();
 
-        // Only the host agent surfaces, and the toggle counts what is left.
+        // Only the host agent surfaces; the toggle counts every stale agent.
         assert_eq!(
             app.rows,
             vec![
@@ -3050,12 +3052,51 @@ mod grouping_tests {
                 SidebarRow::Agent(0),
                 SidebarRow::StaleTail {
                     group: "api".to_string(),
-                    count: 1,
+                    count: 2,
                     expanded: false
                 },
                 SidebarRow::Agent(1),
             ]
         );
+    }
+
+    #[test]
+    fn a_host_agent_alone_in_the_stale_tail_keeps_its_toggle() {
+        let mut app = app();
+        app.apply_snapshot(folding_snapshot(
+            Some(SidebarGroupBy::Project),
+            vec![
+                active(agent("%1", "api", "alpha")),
+                agent("%2", "api", "beta"),
+            ],
+        ));
+        app.host_agent_idx = Some(1);
+
+        // Collapsed and expanded alike, the toggle stays above the host agent,
+        // so the group can be unfolded again from that agent's window.
+        for expanded in [false, true] {
+            app.expanded_groups.clear();
+            if expanded {
+                app.expanded_groups.insert("api".to_string());
+            }
+            app.rebuild_rows();
+            assert_eq!(
+                app.rows,
+                vec![
+                    SidebarRow::Header {
+                        label: "api".to_string(),
+                        count: 2
+                    },
+                    SidebarRow::Agent(0),
+                    SidebarRow::StaleTail {
+                        group: "api".to_string(),
+                        count: 1,
+                        expanded
+                    },
+                    SidebarRow::Agent(1),
+                ]
+            );
+        }
     }
 
     #[test]
