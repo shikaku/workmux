@@ -391,6 +391,11 @@ impl<'a> RowContext<'a> {
 
     /// Intrinsic style for a token (before state/selection post-pass).
     pub fn intrinsic_style(&self, token: TokenId) -> Style {
+        // Fork: the agent of the sidebar's own window keeps its name color
+        // when it sleeps, not bold, so it can be found among sleeping rows.
+        if self.is_stale && self.is_active && token == TokenId::Primary {
+            return Style::default().fg(self.palette.current_worktree_fg);
+        }
         if self.is_stale {
             return Style::default()
                 .fg(self.palette.dimmed)
@@ -1227,6 +1232,28 @@ mod tests {
         );
         assert_eq!(
             ctx.intrinsic_style(TokenId::StatusLabel).fg,
+            Some(palette.dimmed)
+        );
+    }
+
+    #[test]
+    fn a_stale_host_agent_keeps_its_name_color() {
+        let agent = test_agent();
+        let mut ctx = make_context(&agent, None, 0);
+        ctx.is_stale = true;
+        ctx.is_active = true;
+        let palette = ctx.palette;
+        let name = ctx.intrinsic_style(TokenId::Primary);
+        assert_eq!(name.fg, Some(palette.current_worktree_fg));
+        assert!(name.add_modifier.is_empty());
+        // The rest of the row stays dimmed like any stale row.
+        assert_eq!(
+            ctx.intrinsic_style(TokenId::Elapsed).fg,
+            Some(palette.dimmed)
+        );
+        ctx.is_active = false;
+        assert_eq!(
+            ctx.intrinsic_style(TokenId::Primary).fg,
             Some(palette.dimmed)
         );
     }
