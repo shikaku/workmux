@@ -122,7 +122,10 @@ impl SidebarHost {
     /// no commands.
     #[cfg(test)]
     pub(super) fn test_tmux() -> Self {
-        Self::Tmux(TmuxHost(TmuxBackend::new()))
+        // Fork: a socket no server listens on. With the user's server, a test
+        // that toggles a group wrote its fixture into their sidebar options.
+        let socket = std::env::temp_dir().join("workmux-test-no-server");
+        Self::Tmux(TmuxHost(TmuxBackend::for_socket(&socket.to_string_lossy())))
     }
 
     pub(super) fn tmux(&self) -> Option<&TmuxHost> {
