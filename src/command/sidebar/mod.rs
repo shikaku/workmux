@@ -420,7 +420,10 @@ pub fn navigate(action: NavAction) -> Result<()> {
     };
     let target = navigation::select_target(&context, &action)?;
     match &host {
-        SidebarHost::Tmux(tmux) => tmux::switch_client(tmux, &target)?,
+        SidebarHost::Tmux(tmux) => {
+            tmux::switch_client(tmux, &target)?;
+            host.release_window_focus(&context.current_window);
+        }
         SidebarHost::Zellij { .. } | SidebarHost::Rex(_) => mux.switch_to_pane(&target, None)?,
     }
     signal_daemon(&host);

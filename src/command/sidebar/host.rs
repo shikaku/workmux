@@ -46,6 +46,12 @@ impl TmuxHost {
     pub(super) fn host(&self) -> SidebarHost {
         SidebarHost::Tmux(self.clone())
     }
+
+    /// A host for the tmux server at `socket_path`.
+    #[cfg(test)]
+    pub(super) fn for_socket(socket_path: &str) -> Self {
+        Self(TmuxBackend::for_socket(socket_path))
+    }
 }
 
 /// A Rex server hosting sidebars.
@@ -188,6 +194,15 @@ impl SidebarHost {
                 let _ = tmux.cmd().args(&["display-message", message]).run();
             }
             Self::Zellij { .. } | Self::Rex(_) => {}
+        }
+    }
+
+    /// After the client has left `window_id`, give the window's focus back
+    /// from its sidebar, so a return to the window lands where it was before.
+    /// Only tmux keeps a sidebar focused in a window the client left.
+    pub(super) fn release_window_focus(&self, window_id: &str) {
+        if let Self::Tmux(tmux) = self {
+            panes::release_sidebar_focus(tmux, window_id);
         }
     }
 

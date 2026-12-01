@@ -1465,7 +1465,7 @@ impl SidebarApp {
 
     fn focus_pane(&mut self, pane_id: &str) {
         match self.host.focus(self.mux.as_ref(), pane_id) {
-            Ok(FocusOutcome::Focused) => {}
+            Ok(FocusOutcome::Focused) => self.release_host_window_focus(),
             // A window beside this sidebar is already on screen
             Ok(FocusOutcome::WindowNotSwitched)
                 if self.agent_window(pane_id) != self.host_window_id() =>
@@ -1480,6 +1480,14 @@ impl SidebarApp {
         }
         // Signal daemon directly to bypass hook round-trip latency.
         super::daemon_ctrl::signal_daemon(&self.host);
+    }
+
+    /// After a switch, give this sidebar's window its own pane back if the
+    /// client left it; a window still in view is left alone.
+    fn release_host_window_focus(&self) {
+        if let Some(host_window) = self.host_window_id() {
+            self.host.release_window_focus(host_window);
+        }
     }
 
     fn agent_window(&self, pane_id: &str) -> Option<&str> {
@@ -1516,6 +1524,9 @@ impl SidebarApp {
             .host
             .hand_off_selection(self.mux.as_ref(), &window_id, &agent_pane_id)
         {
+            // The hand-off focuses the sidebar in the agent's window on
+            // purpose; the window left behind gets its own pane back.
+            self.release_host_window_focus();
             super::daemon_ctrl::signal_daemon(&self.host);
             return;
         }

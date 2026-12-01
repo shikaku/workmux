@@ -57,6 +57,53 @@ pub(crate) fn find_sidebar_in_window(tmux: &TmuxHost, window_id: &str) -> Result
     Ok(find_sidebar_pane_in_window(tmux, window_id)?.is_some())
 }
 
+/// Whether a `#{pane_active}\t#{@workmux_role}\t#{window_active_clients}`
+/// listing shows a window that no client is viewing, with a sidebar as its
+/// active pane.
+fn unseen_window_focuses_sidebar(output: &str) -> bool {
+    output.lines().any(|line| {
+        let mut fields = line.split('\t');
+        fields.next() == Some("1")
+            && fields.next().map(str::trim) == Some(SIDEBAR_ROLE_VALUE)
+            && fields.next().map(str::trim) == Some("0")
+    })
+}
+
+/// Fork: give a window's focus back from its sidebar to the pane focused
+/// before it, once no client views the window. A click on a sidebar tile
+/// selects the sidebar pane (tmux's MouseDown1Pane does `select-pane -t =`
+/// first) before the sidebar switches the client away, and the window kept
+/// it, so coming back to the window landed in the sidebar.
+///
+/// Called after the client has left: while a client still shows the window,
+/// `last-pane` fires the pane's focus-in, which clears a done or waiting
+/// status the user never saw, and moves the focus of any other client on
+/// the window. A window still in view (the target was in it, or another
+/// client shows it) is left alone.
+pub(crate) fn release_sidebar_focus(tmux: &TmuxHost, window_id: &str) {
+    // An empty target would mean the caller's current window
+    if window_id.is_empty() {
+        return;
+    }
+    let Ok(output) = tmux
+        .cmd()
+        .args(&[
+            "list-panes",
+            "-t",
+            window_id,
+            "-F",
+            "#{pane_active}\t#{@workmux_role}\t#{window_active_clients}",
+        ])
+        .run_and_capture_stdout()
+    else {
+        return;
+    };
+    if unseen_window_focuses_sidebar(&output) {
+        // A window whose only focused pane was the sidebar has no last pane
+        let _ = tmux.cmd().args(&["last-pane", "-t", window_id]).run();
+    }
+}
+
 /// Leave an agent selection for a sidebar process before switching to it.
 pub(crate) fn set_pending_selection(
     tmux: &TmuxHost,
@@ -554,6 +601,119 @@ pub(crate) fn sidebar_is_only_pane(tmux: &TmuxHost, window_id: &str, pane_id: &s
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn only_an_active_sidebar_in_a_window_out_of_view_is_released() {
+        assert!(unseen_window_focuses_sidebar("0\t\t0\n1\tsidebar\t0\n"));
+        // Another client, or the one that stayed, still shows the window
+        assert!(!unseen_window_focuses_sidebar("0\t\t1\n1\tsidebar\t1\n"));
+        assert!(!unseen_window_focuses_sidebar("1\t\t0\n0\tsidebar\t0\n"));
+        assert!(!unseen_window_focuses_sidebar("1\tsidebar-other\t0\n"));
+        assert!(!unseen_window_focuses_sidebar(""));
+    }
+
+    /// A tmux server on its own socket, killed when dropped.
+    struct TestServer {
+        _dir: tempfile::TempDir,
+        socket: String,
+    }
+
+    impl TestServer {
+        fn start() -> Self {
+            let dir = tempfile::tempdir().unwrap();
+            let socket = dir.path().join("tmux").to_string_lossy().into_owned();
+            let server = Self { _dir: dir, socket };
+            server.tmux(&[
+                "-f",
+                "/dev/null",
+                "new-session",
+                "-d",
+                "-x",
+                "120",
+                "-y",
+                "40",
+            ]);
+            server
+        }
+
+        fn tmux(&self, args: &[&str]) -> String {
+            let output = std::process::Command::new("tmux")
+                .arg("-S")
+                .arg(&self.socket)
+                .args(args)
+                .output()
+                .unwrap();
+            assert!(output.status.success(), "tmux {args:?}: {output:?}");
+            String::from_utf8(output.stdout).unwrap().trim().to_string()
+        }
+
+        fn active_pane(&self, window_id: &str) -> String {
+            self.tmux(&["display-message", "-p", "-t", window_id, "#{pane_id}"])
+        }
+    }
+
+    impl Drop for TestServer {
+        fn drop(&mut self) {
+            let _ = std::process::Command::new("tmux")
+                .args(["-S", &self.socket, "kill-server"])
+                .output();
+        }
+    }
+
+    #[test]
+    fn leaving_a_window_gives_its_focus_back_from_the_sidebar() {
+        if which::which("tmux").is_err() {
+            return;
+        }
+        // No client attaches, so every window counts as out of view.
+        let server = TestServer::start();
+        let tmux = TmuxHost::for_socket(&server.socket);
+        let ids = server.tmux(&["display-message", "-p", "#{window_id} #{pane_id}"]);
+        let (window, agent) = ids.split_once(' ').unwrap();
+        let sidebar = server.tmux(&[
+            "split-window",
+            "-d",
+            "-h",
+            "-b",
+            "-t",
+            agent,
+            "-P",
+            "-F",
+            "#{pane_id}",
+        ]);
+        server.tmux(&[
+            "set-option",
+            "-p",
+            "-t",
+            &sidebar,
+            "@workmux_role",
+            "sidebar",
+        ]);
+
+        // A click on a tile: tmux selects the sidebar before the sidebar acts
+        server.tmux(&["select-pane", "-t", &sidebar]);
+        release_sidebar_focus(&tmux, window);
+        assert_eq!(server.active_pane(window), agent);
+
+        // Not focused: nothing to give back, and no flip back to the sidebar
+        release_sidebar_focus(&tmux, window);
+        assert_eq!(server.active_pane(window), agent);
+
+        // A window whose sidebar is the only pane ever focused has no last
+        // pane: the sidebar keeps the focus and nothing fails.
+        let ids = server.tmux(&["new-window", "-d", "-P", "-F", "#{window_id} #{pane_id}"]);
+        let (lone_window, lone_sidebar) = ids.split_once(' ').unwrap();
+        server.tmux(&[
+            "set-option",
+            "-p",
+            "-t",
+            lone_sidebar,
+            "@workmux_role",
+            "sidebar",
+        ]);
+        release_sidebar_focus(&tmux, lone_window);
+        assert_eq!(server.active_pane(lone_window), lone_sidebar);
+    }
 
     #[test]
     fn parses_complete_host_identity() {
