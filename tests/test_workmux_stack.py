@@ -1627,6 +1627,46 @@ class TestStackDashboard:
         assert "NOISE" not in dashboard.screen()
         assert (stack.env.tmp_path / "dash-err").read_text() == ""
 
+    def test_remove_keeps_the_dashboards_project(self, stack: Stack, open_dashboard):
+        stack.run("add feat/x -b")
+        stack.run("add solo -b --only")
+        stack.run("add portal-only -b", cwd=stack.portal)
+        dashboard = open_dashboard(stack.cms)
+
+        dashboard.select("feat-x")
+        dashboard.press("r")
+        dashboard.wait("Remove stack feat/x?")
+        dashboard.press("y")
+        assert poll_until(
+            lambda: not stack.worktree(stack.portal, "feat-x").exists(), timeout=10
+        )
+
+        # The list is fetched again every 5 seconds: one that comes from the
+        # last member's repository shows its worktrees instead.
+        assert not poll_until(lambda: "portal-only" in dashboard.screen(), timeout=7)
+        assert "solo" in dashboard.screen()
+
+    def test_remove_of_the_dashboards_worktree_goes_to_its_repository(
+        self, stack: Stack, open_dashboard
+    ):
+        stack.run("add feat/x -b")
+        stack.run("add solo -b --only")
+        stack.run("add portal-only -b", cwd=stack.portal)
+        dashboard = open_dashboard(
+            stack.worktree(stack.shop, "feat-x") / "packages" / "cms"
+        )
+
+        dashboard.select("feat-x")
+        dashboard.press("r")
+        dashboard.wait("Remove stack feat/x?")
+        dashboard.press("y")
+        assert poll_until(
+            lambda: not stack.worktree(stack.shop, "feat-x").exists(), timeout=10
+        )
+
+        assert not poll_until(lambda: "portal-only" in dashboard.screen(), timeout=7)
+        assert "solo" in dashboard.screen()
+
     def test_uncommitted_changes_of_any_member_need_force(
         self, stack: Stack, open_dashboard
     ):

@@ -275,6 +275,10 @@ impl Target {
         &self.worktree
     }
 
+    pub(super) fn main_worktree_root(&self) -> &Path {
+        &self.context.main_worktree_root
+    }
+
     pub fn label(&self) -> String {
         let repo = self
             .context
