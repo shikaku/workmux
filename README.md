@@ -19,6 +19,40 @@
 
 ---
 
+## About this fork
+
+This is a fork of [raine/workmux](https://github.com/raine/workmux). Its main
+addition is **stacks**: a feature that spans several repositories gets a
+worktree in each of them, on one branch, and `open`, `close`, `merge`, `remove`,
+`rename`, `rebase`, `resurrect`, the dashboard and the sidebar treat them as
+one. `workmux stack` shows a stack and talks to the agents of its members. See
+the [stacks guide](docs/src/content/docs/guide/stacks.md).
+
+Other changes:
+
+- Claude Code's background work: a turn that ends with subagents or workflows
+  still running stays `working`, a conversation sent to the background keeps
+  its pane, and `status_command` runs on every status update
+  ([status tracking](docs/src/content/docs/guide/status-tracking.mdx)).
+- [`workmux panes`](docs/src/content/docs/reference/commands/panes.md) opens a
+  layout's missing panes in an open window, or switches the window to the
+  layout.
+- Sidebar: `session_order_file` pins sessions, `sink_stale_groups: false` keeps
+  dormant groups in place, a click on a group header lands on its first
+  worktree, a sleeping agent of the sidebar's window keeps its name color
+  ([sidebar](docs/src/content/docs/guide/sidebar/index.mdx)).
+- An untracked nested config of the main worktree is found from a linked
+  worktree, and `add --fork` finds conversations started in a subdirectory.
+- Prompts and `!` commands are pasted into Claude Code, so its vim mode does not
+  eat them; `merge --squash` works with `merge.ff = false`; `merge` stops the
+  worktree's sandbox containers.
+
+Build and install with `scripts/install-local`. `workmux --version` shows the
+fork's commit (`+fork.<commit>`), and `workmux update` is disabled, since it
+would install the upstream release.
+
+---
+
 Giga opinionated zero-friction workflow tool for managing
 [git worktrees](https://git-scm.com/docs/git-worktree) and tmux windows as
 isolated development environments. Perfect for running multiple AI agents in
