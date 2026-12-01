@@ -307,6 +307,9 @@ pub enum AgentColumn {
     Project,
     /// Worktree name, with a pane suffix for multi-pane windows.
     Worktree,
+    /// The worktree's feature and member, when it is part of a stack. Rendered
+    /// only while at least one agent works in a stack.
+    Stack,
     /// Remote the agent runs on, or `local`. Rendered only while at least one
     /// agent is remote.
     Machine,
@@ -332,10 +335,11 @@ pub enum AgentColumn {
 }
 
 /// Columns used when the config does not set `dashboard.agent_columns`.
-pub const DEFAULT_AGENT_COLUMNS: [AgentColumn; 9] = [
+pub const DEFAULT_AGENT_COLUMNS: [AgentColumn; 10] = [
     AgentColumn::Number,
     AgentColumn::Project,
     AgentColumn::Worktree,
+    AgentColumn::Stack,
     AgentColumn::Machine,
     AgentColumn::Git,
     AgentColumn::Pr,
@@ -351,6 +355,9 @@ pub enum WorktreeColumn {
     Number,
     Project,
     Worktree,
+    /// The worktree's feature and member, when it is part of a stack. Rendered
+    /// only while at least one listed worktree is.
+    Stack,
     Git,
     Pr,
     PrTitle,
@@ -361,10 +368,11 @@ pub enum WorktreeColumn {
 }
 
 /// Columns used when the config does not set `dashboard.worktree_columns`.
-pub const DEFAULT_WORKTREE_COLUMNS: [WorktreeColumn; 8] = [
+pub const DEFAULT_WORKTREE_COLUMNS: [WorktreeColumn; 9] = [
     WorktreeColumn::Number,
     WorktreeColumn::Project,
     WorktreeColumn::Worktree,
+    WorktreeColumn::Stack,
     WorktreeColumn::Git,
     WorktreeColumn::Pr,
     WorktreeColumn::Mux,
@@ -4357,6 +4365,7 @@ mod tests {
                 AgentColumn::Number,
                 AgentColumn::Project,
                 AgentColumn::Worktree,
+                AgentColumn::Stack,
                 AgentColumn::Machine,
                 AgentColumn::Git,
                 AgentColumn::Pr,
@@ -4478,6 +4487,7 @@ mod tests {
                 WorktreeColumn::Number,
                 WorktreeColumn::Project,
                 WorktreeColumn::Worktree,
+                WorktreeColumn::Stack,
                 WorktreeColumn::Git,
                 WorktreeColumn::Pr,
                 WorktreeColumn::Mux,

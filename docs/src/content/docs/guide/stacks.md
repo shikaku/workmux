@@ -126,7 +126,7 @@ After a crash, `workmux resurrect` opens the whole stack when one of its worktre
 
 ### In the dashboard
 
-The Worktrees tab acts on whole stacks too. It lists one project, and the details below the list name the members of the selected worktree's stack.
+The Worktrees tab acts on whole stacks too. It lists one project, and the details below the list name the members of the selected worktree's stack. Both tabs have a Stack column with the feature and the member, as in `workmux list`.
 
 - `r` shows what each member would lose and removes all of them. Uncommitted changes in any need `f`. For one worktree alone there is `workmux rm --only`.
 - `Enter` goes to the worktree's agent, or else opens the windows of the stack and focuses the selected one. `c` closes them all.

@@ -22,16 +22,16 @@ The `commit` and `merge` values are text sent to the agent's pane. Use the `!` p
 
 ## Defaults
 
-| Option             | Default value                                                        | Description                                                                   |
-| ------------------ | -------------------------------------------------------------------- | ----------------------------------------------------------------------------- |
-| `commit`           | `Commit staged changes with a descriptive message`                   | Natural language prompt                                                       |
-| `merge`            | `!workmux merge`                                                     | Shell command via agent                                                       |
-| `layout`           | `stacked`                                                            | `stacked` (table above preview) or `side_by_side` (preview left, table right) |
-| `preview_size`     | `60`                                                                 | Preview height or width as percentage (10-90)                                 |
-| `agent_columns`    | `[number, project, worktree, machine, git, pr, status, time, title]` | Agents table columns, in display order                                        |
-| `worktree_columns` | `[number, project, worktree, git, pr, mux, age, agent]`              | Worktree table columns, in display order                                      |
-| `close_on_jump`    | `true`                                                               | Close the dashboard after a jump                                              |
-| `input_exit_key`   | `Esc`                                                                | Key to exit input mode (`Esc` or `Ctrl+<letter>`)                             |
+| Option             | Default value                                                               | Description                                                                   |
+| ------------------ | --------------------------------------------------------------------------- | ----------------------------------------------------------------------------- |
+| `commit`           | `Commit staged changes with a descriptive message`                          | Natural language prompt                                                       |
+| `merge`            | `!workmux merge`                                                            | Shell command via agent                                                       |
+| `layout`           | `stacked`                                                                   | `stacked` (table above preview) or `side_by_side` (preview left, table right) |
+| `preview_size`     | `60`                                                                        | Preview height or width as percentage (10-90)                                 |
+| `agent_columns`    | `[number, project, worktree, stack, machine, git, pr, status, time, title]` | Agents table columns, in display order                                        |
+| `worktree_columns` | `[number, project, worktree, stack, git, pr, mux, age, agent]`              | Worktree table columns, in display order                                      |
+| `close_on_jump`    | `true`                                                                      | Close the dashboard after a jump                                              |
+| `input_exit_key`   | `Esc`                                                                       | Key to exit input mode (`Esc` or `Ctrl+<letter>`)                             |
 
 ## Input mode exit key
 
@@ -64,7 +64,7 @@ The jump still updates the pane history used by `Bksp`. The `p` peek action alwa
 ```yaml
 dashboard:
   agent_columns:
-    [number, window, status, title, project, worktree, git, pr, time]
+    [number, window, status, title, project, worktree, stack, git, pr, time]
 ```
 
 | Column      | Content                                          |
@@ -72,6 +72,7 @@ dashboard:
 | `number`    | Jump key of the row, shown under the `#` header  |
 | `project`   | Project name                                     |
 | `worktree`  | Worktree name, with a pane number when it splits |
+| `stack`     | Feature and member of the worktree's stack       |
 | `machine`   | Remote server the agent runs on, or `local`      |
 | `git`       | Branch state, staged and unstaged changes        |
 | `pr`        | Pull request number and check status             |
@@ -85,7 +86,7 @@ dashboard:
 
 A column left out of the list is not rendered, so `agent_columns: [worktree, status, title]` gives a table of just those three. Repeating a column has no effect, and an empty list falls back to the default order.
 
-Dropping `number` hides the jump key, and `1`-`9` still jump to the first nine rows. The `pr` column appears only while at least one agent has a pull request or checks to report, wherever it is placed in the list. Likewise, `machine` appears only while the table lists at least one [remote agent](/guide/remote/), showing the remote's name from `remotes:` and `local` for agents on this machine. The opt-in `pr_title` and `pr_issues` columns stay visible and leave the cell blank when the branch has no pull request or closing issues. `pr_issues` uses GitHub's closing issue references, not arbitrary issue mentions in pull request text. Same-repository issues appear as `#123`; cross-repository issues include the repository, such as `owner/repo#123`. The opt-in `window` column shows the tmux window index used by `prefix + <n>`; backends without window indexes leave the cell blank. A trailing `title`, `prompt`, `pr_title`, or `pr_issues` takes the width left over by the other columns; anywhere else it sizes to its content, and the leftover width sits at the right edge of the table.
+Dropping `number` hides the jump key, and `1`-`9` still jump to the first nine rows. The `pr` column appears only while at least one agent has a pull request or checks to report, wherever it is placed in the list. Likewise, `machine` appears only while the table lists at least one [remote agent](/guide/remote/), showing the remote's name from `remotes:` and `local` for agents on this machine, and `stack` only while an agent works in a [stack](/guide/stacks/), showing the feature and the member as `feat/x:portal`. The opt-in `pr_title` and `pr_issues` columns stay visible and leave the cell blank when the branch has no pull request or closing issues. `pr_issues` uses GitHub's closing issue references, not arbitrary issue mentions in pull request text. Same-repository issues appear as `#123`; cross-repository issues include the repository, such as `owner/repo#123`. The opt-in `window` column shows the tmux window index used by `prefix + <n>`; backends without window indexes leave the cell blank. A trailing `title`, `prompt`, `pr_title`, or `pr_issues` takes the width left over by the other columns; anywhere else it sizes to its content, and the leftover width sits at the right edge of the table.
 
 #### Prompt column
 
@@ -107,6 +108,7 @@ dashboard:
 | `number`    | Jump key of the row, shown under the `#` header |
 | `project`   | Project name                                    |
 | `worktree`  | Worktree name, with the branch when different   |
+| `stack`     | Feature and member of the worktree's stack      |
 | `git`       | Branch state and uncommitted changes            |
 | `pr`        | Pull request number and check status            |
 | `pr_title`  | Pull request title                              |
@@ -117,7 +119,7 @@ dashboard:
 
 The list sets display order; omitted columns are hidden and duplicates are ignored. An absent or empty list uses the default order. Project configuration overrides the global list, and an explicit empty project list resets it to defaults.
 
-A trailing `agent`, `pr_title`, or `pr_issues` fills the remaining width. Elsewhere it sizes to its content, leaving extra space at the right edge. The `pr` column is hidden until a worktree has a pull request or checks, except when it is the only configured column: like the agents table, it stays visible to avoid an empty table. The opt-in PR metadata columns use the same closing-reference and blank-cell behavior as the Agents table.
+A trailing `agent`, `pr_title`, or `pr_issues` fills the remaining width. Elsewhere it sizes to its content, leaving extra space at the right edge. The `pr` column is hidden until a worktree has a pull request or checks, except when it is the only configured column: like the agents table, it stays visible to avoid an empty table. The `stack` column is hidden while no listed worktree is part of a [stack](/guide/stacks/). The opt-in PR metadata columns use the same closing-reference and blank-cell behavior as the Agents table.
 
 Hiding `number` does not disable `1`-`9` jumps. Hiding `git` does not disable Git status updates or remove the selected worktree's Git details from the preview.
 

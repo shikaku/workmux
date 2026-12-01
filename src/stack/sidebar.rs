@@ -21,6 +21,8 @@ pub struct Seat {
     pub member: String,
     /// Position among the members, the main one first.
     pub rank: usize,
+    /// The feature and the member's name, as `workmux list` shows them.
+    pub place: String,
 }
 
 struct Kept {
@@ -103,6 +105,7 @@ impl Index {
                             title: record.main_handle(member).to_string(),
                             member: record.member_label(&member.name),
                             rank,
+                            place: format!("{}:{}", record.feature, member.name),
                         },
                     ));
                 }
@@ -240,6 +243,7 @@ mod tests {
                 title: "feat-x".to_string(),
                 member: "cms".to_string(),
                 rank: 0,
+                place: "feat/x:main".to_string(),
             })
         );
         assert_eq!(fixture.index().seat(&fixture.repo), None);

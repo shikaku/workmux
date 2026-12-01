@@ -36,7 +36,16 @@ pub fn render_worktree_table(f: &mut Frame, app: &mut App, area: Rect) {
         worktree.pr_info.is_some() || app.get_checks_for_worktree(worktree).is_some()
     });
 
-    let columns = visible_columns(&app.config.dashboard.worktree_columns(), show_pr_column);
+    let show_stack_column = app
+        .worktrees
+        .iter()
+        .any(|worktree| app.stack_places.contains_key(&worktree.path));
+
+    let columns = visible_columns(
+        &app.config.dashboard.worktree_columns(),
+        show_pr_column,
+        show_stack_column,
+    );
     let show_pr_column = columns.contains(&WorktreeColumn::Pr);
 
     // Pre-compute row data
@@ -128,6 +137,7 @@ pub fn render_worktree_table(f: &mut Frame, app: &mut App, area: Rect) {
                 jump_key,
                 project,
                 worktree_display,
+                stack: app.stack_places.get(&wt.path).cloned().unwrap_or_default(),
                 is_main: wt.is_main,
                 is_current,
                 git_spans,
@@ -161,6 +171,8 @@ struct WorktreeRowData {
     jump_key: String,
     project: String,
     worktree_display: String,
+    /// Feature and member, for a worktree of a stack.
+    stack: String,
     is_main: bool,
     is_current: bool,
     git_spans: Vec<(String, Style)>,
@@ -172,13 +184,21 @@ struct WorktreeRowData {
     age: String,
 }
 
-/// Hide PR until GitHub status is available, unless it is the only configured
-/// column and hiding it would blank the table.
-fn visible_columns(configured: &[WorktreeColumn], show_pr_column: bool) -> Vec<WorktreeColumn> {
+/// Hide PR until GitHub status is available, and Stack while no listed
+/// worktree is part of a stack, unless hiding them would blank the table.
+fn visible_columns(
+    configured: &[WorktreeColumn],
+    show_pr_column: bool,
+    show_stack_column: bool,
+) -> Vec<WorktreeColumn> {
     let visible: Vec<_> = configured
         .iter()
         .copied()
-        .filter(|column| *column != WorktreeColumn::Pr || show_pr_column)
+        .filter(|column| match column {
+            WorktreeColumn::Pr => show_pr_column,
+            WorktreeColumn::Stack => show_stack_column,
+            _ => true,
+        })
         .collect();
     if visible.is_empty() {
         configured.to_vec()
@@ -199,6 +219,7 @@ fn worktree_cell(
         WorktreeColumn::Project => Cell::from(row.project.clone()),
         WorktreeColumn::Worktree => Cell::from(row.worktree_display.clone())
             .style(format::make_row_style(row.is_current, row.is_main, palette)),
+        WorktreeColumn::Stack => Cell::from(row.stack.clone()),
         WorktreeColumn::Git => Cell::from(format::spans_to_line(row.git_spans.clone())),
         WorktreeColumn::Pr => Cell::from(format::spans_to_line(row.pr_spans.clone())),
         WorktreeColumn::PrTitle => Cell::from(row.pr_title.clone()),
@@ -241,6 +262,7 @@ fn build_worktree_table(
             WorktreeColumn::Number => ResourceHeaderCell::Plain("#"),
             WorktreeColumn::Project => ResourceHeaderCell::Plain("Project"),
             WorktreeColumn::Worktree => ResourceHeaderCell::Plain("Worktree"),
+            WorktreeColumn::Stack => ResourceHeaderCell::Plain("Stack"),
             WorktreeColumn::Git => ResourceHeaderCell::Git,
             WorktreeColumn::Pr => ResourceHeaderCell::Pr,
             WorktreeColumn::PrTitle => ResourceHeaderCell::Plain("PR Title"),
@@ -258,6 +280,8 @@ fn build_worktree_table(
         .map(|r| r.worktree_display.clone())
         .collect();
     let max_worktree_width = format::calc_column_width(&worktree_names, 8, worktree_max_width, 1);
+    let stacks: Vec<String> = row_data.iter().map(|row| row.stack.clone()).collect();
+    let max_stack_width = format::calc_column_width(&stacks, 5, 40, 1);
     let max_git_width = row_data
         .iter()
         .map(|row| {
@@ -302,6 +326,7 @@ fn build_worktree_table(
             WorktreeColumn::Number => Constraint::Length(2),
             WorktreeColumn::Project => Constraint::Length(max_project_width),
             WorktreeColumn::Worktree => Constraint::Length(max_worktree_width),
+            WorktreeColumn::Stack => Constraint::Length(max_stack_width),
             WorktreeColumn::Git => Constraint::Length(max_git_width as u16),
             WorktreeColumn::Pr => Constraint::Length(max_pr_width as u16),
             WorktreeColumn::PrTitle if index == last_column => Constraint::Fill(1),
@@ -649,6 +674,7 @@ mod tests {
             jump_key: "1".into(),
             project: "proj".into(),
             worktree_display: "wt".into(),
+            stack: String::new(),
             is_main: false,
             is_current: false,
             git_spans: vec![("+1".into(), Style::default())],
@@ -698,7 +724,8 @@ mod tests {
 
     #[test]
     fn worktree_table_preserves_default_layout() {
-        let buffer = render(&DEFAULT_WORKTREE_COLUMNS, vec![row()], 80, None);
+        let columns = visible_columns(&DEFAULT_WORKTREE_COLUMNS, true, false);
+        let buffer = render(&columns, vec![row()], 80, None);
         assert_eq!(
             line(&buffer, 0),
             "#  Project Worktree  Git   PR    Mux  Age  Agent"
@@ -758,7 +785,7 @@ mod tests {
     #[test]
     fn trailing_agent_fills_after_pr_is_hidden() {
         use WorktreeColumn::*;
-        let columns = visible_columns(&[Agent, Pr], false);
+        let columns = visible_columns(&[Agent, Pr], false, false);
         assert_eq!(columns, [Agent]);
         let mut data = row();
         data.agent_line = Line::from("working").right_aligned();
@@ -770,19 +797,43 @@ mod tests {
     fn pr_visibility_preserves_order_and_pr_only_fallback() {
         use WorktreeColumn::*;
         assert_eq!(
-            visible_columns(&[Agent, Pr, Worktree], false),
+            visible_columns(&[Agent, Pr, Worktree], false, false),
             [Agent, Worktree]
         );
         assert_eq!(
-            visible_columns(&[Agent, Pr, Worktree], true),
+            visible_columns(&[Agent, Pr, Worktree], true, false),
             [Agent, Pr, Worktree]
         );
-        assert_eq!(visible_columns(&[Pr], false), [Pr]);
+        assert_eq!(visible_columns(&[Pr], false, false), [Pr]);
         let mut data = row();
         data.pr_spans = format_pr_status(None, None, false, 0, &palette());
-        let buffer = render(&visible_columns(&[Pr], false), vec![data], 20, None);
+        let buffer = render(&visible_columns(&[Pr], false, false), vec![data], 20, None);
         assert_eq!(line(&buffer, 0), "PR");
         assert_eq!(line(&buffer, 1), "-");
+    }
+
+    #[test]
+    fn stack_column_shows_only_with_a_stack() {
+        assert!(
+            !visible_columns(&DEFAULT_WORKTREE_COLUMNS, true, false)
+                .contains(&WorktreeColumn::Stack)
+        );
+        let columns = visible_columns(&DEFAULT_WORKTREE_COLUMNS, false, true);
+        let mut stacked = row();
+        stacked.stack = "feat/x:portal".into();
+        let buffer = render(&columns, vec![stacked, row()], 80, None);
+        assert_eq!(
+            line(&buffer, 0),
+            "#  Project Worktree  Stack          Git   Mux  Age  Agent"
+        );
+        assert_eq!(
+            line(&buffer, 1),
+            "1  proj    wt        feat/x:portal  +1    ●    2h   working"
+        );
+        assert_eq!(
+            line(&buffer, 2),
+            "1  proj    wt                       +1    ●    2h   working"
+        );
     }
 
     #[test]

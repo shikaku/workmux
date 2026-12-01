@@ -144,6 +144,10 @@ pub struct App {
     pub pending_remove: Option<RemovePlan>,
     /// The stacks of the listed worktrees, by path
     pub worktree_stacks: HashMap<PathBuf, String>,
+    /// Feature and member of the agents' and worktrees' stacks, by path, for
+    /// the Stack columns
+    pub stack_places: HashMap<PathBuf, String>,
+    stack_index: crate::stack::sidebar::Index,
     pub removals: WorktreeRemovals,
     /// Pending bulk sweep state (shown in sweep modal)
     pub pending_sweep: Option<SweepState>,
@@ -299,6 +303,8 @@ impl App {
             worktree_sort_mode: WorktreeSortMode::load(),
             pending_remove: None,
             worktree_stacks: HashMap::new(),
+            stack_places: HashMap::new(),
+            stack_index: crate::stack::sidebar::Index::default(),
             removals: WorktreeRemovals::default(),
             pending_sweep: None,
             pending_project_picker: None,
@@ -336,6 +342,27 @@ impl App {
         app.spawn_worktree_fetch();
 
         Ok(app)
+    }
+
+    /// Place the agents and the listed worktrees in their stacks. The index
+    /// asks git again only when a stack or a repository's config changed.
+    pub(super) fn refresh_stack_places(&mut self) {
+        self.stack_index.refresh();
+        let paths = self
+            .all_agents
+            .iter()
+            .filter(|agent| agent.remote.is_none())
+            .map(|agent| &agent.path)
+            .chain(self.all_worktrees.iter().map(|worktree| &worktree.path));
+        let mut places = HashMap::new();
+        for path in paths {
+            if !places.contains_key(path)
+                && let Some(seat) = self.stack_index.seat(path)
+            {
+                places.insert(path.clone(), seat.place);
+            }
+        }
+        self.stack_places = places;
     }
 
     pub fn refresh(&mut self) {
@@ -415,6 +442,7 @@ impl App {
         // Apply session scope filter after caching repo roots
         self.scope_mode
             .retain_agents(&mut self.all_agents, self.launch_session.as_deref());
+        self.refresh_stack_places();
 
         // Trigger background git status fetch every 5 seconds
         if self.last_git_fetch.elapsed() >= Duration::from_secs(5) {
