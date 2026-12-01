@@ -2,6 +2,7 @@
 
 import json
 import re
+import shlex
 import subprocess
 from dataclasses import dataclass
 from pathlib import Path
@@ -1538,14 +1539,12 @@ class Dashboard:
 
     WINDOW = "dash"
 
-    def __init__(self, stack: Stack, cwd: Path):
+    def __init__(self, stack: Stack, cwd: Path, tab: str = "worktrees"):
         assert isinstance(stack.env, TmuxEnvironment)
         self.env = stack.env
         # It takes the directory of the active pane, so it has to be in it, and
         # `stack.run` types into that pane: it is of no use from here on.
-        command = (
-            f"{stack.exe} dashboard --tab worktrees 2> {self.env.tmp_path}/dash-err"
-        )
+        command = f"{stack.exe} dashboard --tab {tab} 2> {self.env.tmp_path}/dash-err"
         self.env.tmux(["new-window", "-n", self.WINDOW, "-c", str(cwd), command])
         self.env.tmux(
             ["resize-window", "-t", self.WINDOW, "-x", "140", "-y", "40"], check=False
@@ -1581,8 +1580,8 @@ class Dashboard:
 
 @pytest.fixture
 def open_dashboard(stack: Stack):
-    def open_at(cwd: Path) -> Dashboard:
-        return Dashboard(stack, cwd)
+    def open_at(cwd: Path, tab: str = "worktrees") -> Dashboard:
+        return Dashboard(stack, cwd, tab)
 
     return open_at
 
@@ -1594,9 +1593,47 @@ class TestStackDashboard:
         dashboard = open_dashboard(stack.cms)
 
         dashboard.select("feat-x")
-        dashboard.wait("Stack   cms, portal")
+        dashboard.wait("│Stack   cms, portal")
         dashboard.select("solo")
-        assert poll_until(lambda: "Stack   " not in dashboard.screen())
+        assert poll_until(lambda: "│Stack   " not in dashboard.screen())
+
+    def test_stack_column_names_feature_and_member(self, stack: Stack, open_dashboard):
+        stack.run("add feat/x -b")
+        stack.run("add solo -b --only")
+        dashboard = open_dashboard(stack.portal)
+
+        screen = dashboard.wait("feat-x", "feat/x:portal")
+        header = next(line for line in screen.splitlines() if "#  Project" in line)
+        assert "Stack" in header
+
+    def test_stack_column_is_hidden_without_stacks(self, stack: Stack, open_dashboard):
+        stack.run("add solo -b --only")
+        dashboard = open_dashboard(stack.cms)
+
+        dashboard.wait("solo")
+        assert "Stack" not in dashboard.screen()
+
+    def test_agents_tab_has_the_stack_column(self, stack: Stack, open_dashboard):
+        # An agent that stays in the foreground, or the dashboard drops it.
+        agent = stack.env.tmp_path / "fake-agent"
+        agent.write_text(
+            "#!/bin/bash\n"
+            f"export XDG_STATE_HOME={shlex.quote(stack.env.env['XDG_STATE_HOME'])}\n"
+            f"{shlex.quote(str(stack.exe))} set-window-status working </dev/null\n"
+            "while :; do sleep 60; done\n"
+        )
+        agent.chmod(0o755)
+        panes = [{"command": str(agent)}]
+        stack.configure(stack.cms, panes=panes, stack={"portal": "../../../portal"})
+        stack.configure(stack.portal, panes=panes)
+        stack.run("add feat/x -b")
+        stack.run("add solo -b --only")
+
+        dashboard = open_dashboard(stack.cms, tab="agents")
+
+        screen = dashboard.wait("feat/x:main", "feat/x:portal", "solo")
+        solo = next(line for line in screen.splitlines() if " solo " in line)
+        assert "feat/x" not in solo
 
     def test_remove_takes_the_whole_stack(self, stack: Stack, open_dashboard):
         stack.run("add feat/x -b")
