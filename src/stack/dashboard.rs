@@ -186,15 +186,9 @@ impl Removal {
     }
 }
 
-/// Go back to `cwd`, or to `home` when `cwd` was a removed worktree, as
-/// removing a worktree outside stacks leaves the dashboard in the main
-/// worktree of the same repository.
-fn return_to(cwd: Option<&Path>, home: Option<&Path>) {
-    let target = cwd.filter(|cwd| cwd.is_dir()).or(home);
-    if let Some(target) = target {
-        let _ = std::env::set_current_dir(target);
-    }
-}
+/// Held while a stack is removed: its members change the process's directory,
+/// which one removal saves and restores for the next.
+static REMOVING: std::sync::Mutex<()> = std::sync::Mutex::new(());
 
 /// Remove the whole stack of `worktree`. Without `force`, uncommitted changes
 /// in any of its worktrees keep all of them.
@@ -216,18 +210,24 @@ pub fn remove(worktree: &Path, keep_branch: bool, force: bool) -> Result<rm::Sum
         .live_members()
         .map(|member| (member.worktree.clone(), canon_or_self(&member.worktree)))
         .collect();
-    // Removing a worktree moves into the main worktree of its repository, and
-    // the dashboard lists the repository of its current directory.
-    let cwd = std::env::current_dir().ok();
-    let home = cwd.as_deref().and_then(|cwd| {
-        let cwd = canon_or_self(cwd);
+    let _removing = REMOVING
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner);
+    // Removing a worktree moves into the main worktree of its repository.
+    // Come back to where the dashboard was, or, from a worktree of the stack,
+    // which may go only later, stay in its repository's main worktree, as a
+    // worktree outside stacks does.
+    let back = std::env::current_dir().ok().map(|cwd| {
+        let canonical = canon_or_self(&cwd);
         targets
             .iter()
-            .find(|target| cwd.starts_with(canon_or_self(target.worktree())))
-            .map(|target| target.main_worktree_root().to_path_buf())
+            .find(|target| canonical.starts_with(canon_or_self(target.worktree())))
+            .map_or(cwd, |target| target.main_worktree_root().to_path_buf())
     });
     let mut summary = rm::remove(targets, keep_branch, true);
-    return_to(cwd.as_deref(), home.as_deref());
+    if let Some(back) = back {
+        let _ = std::env::set_current_dir(back);
+    }
     for path in &mut summary.paths {
         if let Some(canonical) = canonical.get(path) {
             *path = canonical.clone();

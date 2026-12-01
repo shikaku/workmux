@@ -268,7 +268,8 @@ impl App {
         let repo_override = self
             .worktree_project_override
             .as_ref()
-            .map(|(_, p)| p.clone());
+            .map(|(_, p)| p.clone())
+            .or_else(|| self.home_repo.clone());
 
         std::thread::spawn(move || {
             struct ResetFlag(Arc<AtomicBool>);

@@ -49,6 +49,10 @@ pub struct App {
     selected_pane_id: Option<String>,
     /// The directory from which the dashboard was launched (used to indicate the active worktree).
     pub current_worktree: Option<PathBuf>,
+    /// Main worktree of the repository the dashboard was opened in, which the
+    /// Worktrees tab lists unless a project was picked. Removing a stack moves
+    /// the process through other repositories.
+    home_repo: Option<PathBuf>,
     pub stale_threshold_secs: u64,
     /// Pane IDs manually marked as sleeping in the current tmux server.
     pub sleeping_pane_ids: HashSet<String>,
@@ -202,6 +206,9 @@ impl App {
             .get_client_active_pane_path()
             .or_else(|_| std::env::current_dir())
             .ok();
+        let home_repo = std::env::current_dir()
+            .ok()
+            .and_then(|cwd| git::get_main_worktree_root_in(Some(&cwd)).ok());
 
         // Preview size: CLI override > tmux saved > config default
         // Clamp to 10-90 to handle manually corrupted tmux variables
@@ -252,6 +259,7 @@ impl App {
             table_state: TableState::default(),
             selected_pane_id: None,
             current_worktree,
+            home_repo,
             stale_threshold_secs: config.stale_after_secs(),
             sleeping_pane_ids: HashSet::new(),
             config,
@@ -363,6 +371,15 @@ impl App {
             }
         }
         self.stack_places = places;
+    }
+
+    /// Feature and member of the stack a local agent works in. A remote agent's
+    /// path names a directory on another machine.
+    pub fn stack_place(&self, agent: &AgentPane) -> Option<&str> {
+        if agent.remote.is_some() {
+            return None;
+        }
+        self.stack_places.get(&agent.path).map(String::as_str)
     }
 
     pub fn refresh(&mut self) {

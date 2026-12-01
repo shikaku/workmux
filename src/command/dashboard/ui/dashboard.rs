@@ -386,7 +386,7 @@ fn render_table(f: &mut Frame, app: &mut App, area: Rect) {
     let show_stack_column = app
         .agents
         .iter()
-        .any(|agent| app.stack_places.contains_key(&agent.path));
+        .any(|agent| app.stack_place(agent).is_some());
     let columns = visible_columns(
         &app.config.dashboard.agent_columns(),
         show_pr_column,
@@ -516,11 +516,7 @@ fn render_table(f: &mut Frame, app: &mut App, area: Rect) {
                 worktree_display,
                 worktree_base,
                 worktree_suffix,
-                stack: app
-                    .stack_places
-                    .get(&agent.path)
-                    .cloned()
-                    .unwrap_or_default(),
+                stack: app.stack_place(agent).unwrap_or_default().to_string(),
                 is_main,
                 is_current,
                 machine: agent.remote.as_ref().map_or_else(
