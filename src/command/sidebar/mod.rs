@@ -417,6 +417,7 @@ pub fn navigate(action: NavAction) -> Result<()> {
             let context = tmux::navigation_context(tmux)?;
             let target = navigation::select_target(&context, &action)?;
             tmux::switch_client(tmux, &target)?;
+            host.release_window_focus(&context.current_window);
         }
         SidebarHost::Zellij { .. } => {
             let context = placed::navigation_context(&host, mux.as_ref())?;
