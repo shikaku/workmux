@@ -65,6 +65,7 @@ cycles through all sessions by default:
 | `workmux sidebar next`          | Switch to the next agent (wraps)                     |
 | `workmux sidebar prev`          | Switch to the previous agent (wraps)                 |
 | `workmux sidebar jump <N>`      | Jump to the Nth agent (1-indexed)                    |
+| `workmux sidebar hint`          | Fork: show jump labels in this window's sidebar      |
 | `workmux sidebar filter`        | Toggle session filter (none/session)                 |
 | `workmux sidebar filter <MODE>` | Set filter mode: `none`/`all` or `session`/`project` |
 | `workmux sidebar group`         | Toggle grouping between grouped and flat             |
@@ -106,7 +107,13 @@ sidebar:
   collapse_stale: true # while grouped, fold stale agents behind a toggle
   # sink_stale_groups: false # fork: all-stale groups keep their place, no STALE rule
   # session_order_file: ~/.local/state/tmux/session-order # fork: pinned sessions, grouped by session
+  # hint_keys: asdfghjkl # fork: keys of the jump labels, in the order rows get them
 ```
+
+Fork: `workmux sidebar hint` focuses the current window's sidebar and labels
+every agent and folded group in it; a label goes to its agent or unfolds its
+group, `Esc` gives the focus back. See
+[Jump labels](/guide/sidebar/#jump-labels-fork).
 
 Set `enter_action: select` to show the selected agent's window while keeping
 focus in its sidebar, so `j`/`k` can continue scanning agents. Press `o` to

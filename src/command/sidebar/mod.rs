@@ -32,6 +32,7 @@ mod daemon;
 mod daemon_ctrl;
 #[cfg(target_os = "macos")]
 mod fsevent;
+pub(crate) mod hint;
 mod host;
 mod navigation;
 mod placed;
@@ -428,6 +429,15 @@ pub fn navigate(action: NavAction) -> Result<()> {
     }
     signal_daemon(&host);
     Ok(())
+}
+
+/// Fork: jump labels in the sidebar of the current window.
+pub fn hint() -> Result<()> {
+    let (_, host) = sidebar_mux()?;
+    match host.tmux() {
+        Some(tmux) => tmux::panes::start_hint(tmux),
+        None => bail!("`workmux sidebar hint` needs tmux; press `;` in the sidebar instead"),
+    }
 }
 
 /// Set sidebar filter mode from CLI. Toggles if no mode is given.

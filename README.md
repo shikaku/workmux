@@ -39,7 +39,8 @@ Other changes:
   layout.
 - Sidebar: `session_order_file` pins sessions, `sink_stale_groups: false` keeps
   dormant groups in place, a click on a group header lands on its first
-  worktree, a sleeping agent of the sidebar's window keeps its name color
+  worktree, a sleeping agent of the sidebar's window keeps its name color,
+  `workmux sidebar hint` puts jump labels on every agent
   ([sidebar](docs/src/content/docs/guide/sidebar/index.mdx)).
 - An untracked nested config of the main worktree is found from a linked
   worktree, and `add --fork` finds conversations started in a subdirectory.

@@ -15,6 +15,7 @@ use crate::tmux_style;
 use crate::ui::theme::ThemePalette;
 
 use super::app::{SidebarApp, SidebarFilterMode, SidebarLayoutMode, SidebarRow};
+use super::hint::LabelState;
 use super::stacks;
 use super::template::TokenId;
 use super::template::context::{RowContext, SidebarStatus};
@@ -498,7 +499,9 @@ pub fn render_sidebar(f: &mut Frame, app: &mut SidebarApp) {
     let inner = render_template_error(f, app, inner);
 
     // A named view footer already includes the session filter.
-    let footer = if let Some(options) = app.active_notice() {
+    let footer = if app.hint.is_some() {
+        Some(notice_line(app, HINT_FOOTER, inner.width as usize))
+    } else if let Some(options) = app.active_notice() {
         Some(notice_line(app, options, inner.width as usize))
     } else if app.view_name.is_none() && app.filter_mode == SidebarFilterMode::Session {
         Some(filter_footer_line(app))
@@ -530,6 +533,9 @@ pub fn render_sidebar(f: &mut Frame, app: &mut SidebarApp) {
     render_exit_confirmation(f, app);
 }
 
+/// Fork: the footer of hint mode, longest wording first.
+const HINT_FOOTER: &[&str] = &["type a label  ·  esc  back", "label  ·  esc", "esc"];
+
 /// Keys the sidebar answers to, paired with what they do. Keys that only act
 /// on groups are listed while grouping is on, since that is the only time they
 /// have anything to act on.
@@ -543,6 +549,7 @@ fn help_entries(app: &SidebarApp) -> Vec<(&'static str, &'static str)> {
         ("g G", "first last"),
         ("enter", enter_label),
         ("o", "focus pane"),
+        (";", "jump labels"),
     ];
     if app.group_by.is_some() {
         entries.extend([
@@ -1267,6 +1274,90 @@ fn status_counts<'a>(
 }
 
 /// Chevron showing whether a toggle's agents are visible.
+/// Fork: a row's jump label, two columns wide, while hint mode is on. Once
+/// the first key of a pair is typed, the labels it rules out go dim, and
+/// those it starts keep it dim before the key still to come.
+fn hint_label_spans(app: &SidebarApp, row: usize) -> Option<Vec<Span<'static>>> {
+    let (label, state) = app.hint_label(row)?;
+    let bright = Style::default()
+        .fg(app.palette.keycap)
+        .add_modifier(Modifier::BOLD);
+    let dim = Style::default()
+        .fg(app.palette.dimmed)
+        .add_modifier(Modifier::DIM);
+    let mut spans = match state {
+        LabelState::Open => vec![Span::styled(label.to_string(), bright)],
+        LabelState::Out => vec![Span::styled(label.to_string(), dim)],
+        LabelState::Started => {
+            let split = label.chars().next().map_or(0, char::len_utf8);
+            vec![
+                Span::styled(label[..split].to_string(), dim),
+                Span::styled(label[split..].to_string(), bright),
+            ]
+        }
+    };
+    let width = display_width(label);
+    if width < 2 {
+        spans.push(Span::raw(" ".repeat(2 - width)));
+    }
+    Some(spans)
+}
+
+/// Fork: put a jump label over the first two columns of a line. The label
+/// takes the line's background where it has none of its own.
+fn overlay_label(spans: Vec<Span<'static>>, label: Vec<Span<'static>>) -> Vec<Span<'static>> {
+    let bg = spans.first().and_then(|span| span.style.bg);
+    let mut out: Vec<Span<'static>> = label
+        .into_iter()
+        .map(|mut span| {
+            if span.style.bg.is_none()
+                && let Some(bg) = bg
+            {
+                span.style = span.style.bg(bg);
+            }
+            span
+        })
+        .collect();
+    let mut covered = 0;
+    for span in spans {
+        if covered >= 2 {
+            out.push(span);
+            continue;
+        }
+        let mut rest = String::new();
+        for ch in span.content.chars() {
+            if covered >= 2 {
+                rest.push(ch);
+            } else {
+                covered += UnicodeWidthChar::width(ch).unwrap_or(0);
+            }
+        }
+        // A wide character cut in half leaves a column to fill.
+        if covered > 2 {
+            rest.insert_str(0, &" ".repeat(covered - 2));
+            covered = 2;
+        }
+        if !rest.is_empty() {
+            out.push(Span::styled(rest, span.style));
+        }
+    }
+    out
+}
+
+/// Fork: `line` with the jump label of `row` over its start, if it has one.
+fn with_hint_label(app: &SidebarApp, row: usize, line: Line<'static>) -> Line<'static> {
+    match hint_label_spans(app, row) {
+        Some(label) => {
+            let style = line.style;
+            let alignment = line.alignment;
+            let mut labeled = Line::from(overlay_label(line.spans, label)).style(style);
+            labeled.alignment = alignment;
+            labeled
+        }
+        None => line,
+    }
+}
+
 fn chevron(expanded: bool) -> &'static str {
     if expanded { "\u{25be}" } else { "\u{25b8}" }
 }
@@ -1380,6 +1471,9 @@ fn render_compact_list(f: &mut Frame, app: &mut SidebarApp, area: Rect) {
                     width.saturating_sub(indent.len()),
                     &render_options,
                 ));
+                if let Some(label) = hint_label_spans(app, row_idx) {
+                    spans = overlay_label(spans, label);
+                }
 
                 // Post-pass: apply selection background where the template has
                 // not already supplied an explicit user `bg=`.
@@ -1398,24 +1492,32 @@ fn render_compact_list(f: &mut Frame, app: &mut SidebarApp, area: Rect) {
             SidebarRow::Rule { label } => ListItem::new(labeled_rule(app, label, width)),
             SidebarRow::StaleTail {
                 count, expanded, ..
-            } => ListItem::new(stale_tail_line(
+            } => ListItem::new(with_hint_label(
                 app,
-                *count,
-                *expanded,
-                app.list_state.selected() == Some(row_idx),
-                width,
+                row_idx,
+                stale_tail_line(
+                    app,
+                    *count,
+                    *expanded,
+                    app.list_state.selected() == Some(row_idx),
+                    width,
+                ),
             )),
             SidebarRow::StaleGroup {
                 label,
                 count,
                 expanded,
-            } => ListItem::new(stale_group_line(
+            } => ListItem::new(with_hint_label(
                 app,
-                label,
-                *count,
-                *expanded,
-                app.list_state.selected() == Some(row_idx),
-                width,
+                row_idx,
+                stale_group_line(
+                    app,
+                    label,
+                    *count,
+                    *expanded,
+                    app.list_state.selected() == Some(row_idx),
+                    width,
+                ),
             )),
         })
         .collect();
@@ -1649,12 +1751,16 @@ fn render_tile_list(f: &mut Frame, app: &mut SidebarApp, area: Rect) {
                     if row_idx > 0 && matches!(app.rows[row_idx - 1], SidebarRow::Agent(_)) {
                         lines.push(tile_divider(app, sep_width));
                     }
-                    lines.push(stale_tail_line(
+                    lines.push(with_hint_label(
                         app,
-                        *count,
-                        *expanded,
-                        app.list_state.selected() == Some(row_idx),
-                        sep_width,
+                        row_idx,
+                        stale_tail_line(
+                            app,
+                            *count,
+                            *expanded,
+                            app.list_state.selected() == Some(row_idx),
+                            sep_width,
+                        ),
                     ));
                     if row_idx == app.rows.len() - 1 {
                         lines.push(tile_divider(app, sep_width));
@@ -1671,13 +1777,17 @@ fn render_tile_list(f: &mut Frame, app: &mut SidebarApp, area: Rect) {
                         lines.push(tile_divider(app, sep_width));
                     }
                     let selected = app.list_state.selected() == Some(row_idx);
-                    let mut spans = stale_group_line(
+                    let mut spans = with_hint_label(
                         app,
-                        label,
-                        *count,
-                        *expanded,
-                        selected,
-                        sep_width.saturating_sub(1),
+                        row_idx,
+                        stale_group_line(
+                            app,
+                            label,
+                            *count,
+                            *expanded,
+                            selected,
+                            sep_width.saturating_sub(1),
+                        ),
                     )
                     .spans;
                     let bg = if selected {
@@ -1769,8 +1879,13 @@ fn render_tile_list(f: &mut Frame, app: &mut SidebarApp, area: Rect) {
                 let mut line_spans: Vec<Span> =
                     vec![Span::styled("▌ ", stripe_bg_style), Span::raw(indent)];
 
-                // Chrome: icon column (status icon on line 1, blank on lines 2+)
-                if line_idx == 0 {
+                // Chrome: icon column (status icon on line 1, blank on lines 2+).
+                // Fork: a jump label takes the icon's place.
+                if line_idx == 0
+                    && let Some(label) = hint_label_spans(app, row_idx)
+                {
+                    line_spans.extend(label);
+                } else if line_idx == 0 {
                     for (text, style) in &ctx.status_icon_spans {
                         line_spans.push(Span::styled(text.clone(), *style));
                     }
@@ -2966,6 +3081,45 @@ mod tests {
             .collect::<String>();
         assert!(text.contains("Quit sidebar?"));
         assert!(text.contains("yes / no"));
+    }
+
+    /// Fork: the labels take the status icon's place, and the footer says how
+    /// to leave.
+    #[test]
+    fn hint_labels_replace_the_status_icon_in_every_vertical_layout() {
+        for layout in [SidebarLayoutMode::Tiles, SidebarLayoutMode::Compact] {
+            let mut app = tile_fixture();
+            app.agents.truncate(2);
+            app.layout_mode = layout;
+            app.rebuild_rows();
+            app.start_hint(None);
+
+            let backend = TestBackend::new(30, 12);
+            let mut terminal = Terminal::new(backend).unwrap();
+            terminal.draw(|f| render_sidebar(f, &mut app)).unwrap();
+            let buffer = terminal.backend().buffer();
+            let lines: Vec<String> = (0..12)
+                .map(|y| (0..30).map(|x| buffer[(x, y)].symbol()).collect::<String>())
+                .collect();
+
+            let first = match layout {
+                SidebarLayoutMode::Tiles => "▌ a  auth-refresh",
+                SidebarLayoutMode::Compact => " a  auth-refresh",
+            };
+            let second = first.replace("a  auth-refresh", "s  rate-limit");
+            assert!(
+                lines.iter().any(|l| l.starts_with(first)),
+                "{layout:?}: {lines:#?}"
+            );
+            assert!(
+                lines.iter().any(|l| l.starts_with(&second)),
+                "{layout:?}: {lines:#?}"
+            );
+            assert!(
+                lines.last().unwrap().contains("esc"),
+                "{layout:?}: {lines:#?}"
+            );
+        }
     }
 
     #[test]
