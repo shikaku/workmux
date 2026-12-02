@@ -109,7 +109,7 @@ sidebar:
   # session_order_file: ~/.local/state/tmux/session-order # fork: pinned sessions, grouped by session
   # hint_keys: "1234qwerasdfzxcv" # fork: keys of the jump labels, in the order rows get them
   # hint_prefix_keys: "f" # fork: keys that only start longer labels (f1, ff1...)
-  # hint_order: top # fork: "top", "bottom" or "nearest" (out from the current agent)
+  # hint_order: top # fork: "top" or "nearest" (out from the current agent)
 ```
 
 Fork: `workmux sidebar hint` focuses the current window's sidebar and labels
