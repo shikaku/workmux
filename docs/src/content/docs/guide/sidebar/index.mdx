@@ -134,8 +134,9 @@ sidebar:
   hint_keys: "1234qwerasdfzxcv"
   # Fork: keys that only start longer labels (default: "f")
   hint_prefix_keys: "f"
-  # Fork: "top" (default) labels rows top to bottom; "nearest" goes out from
-  # the current agent, so its neighbors get the simplest keys
+  # Fork: "top" (default) labels rows top to bottom, "bottom" bottom to top;
+  # "nearest" goes out from the current agent, so its neighbors get the
+  # simplest keys
   hint_order: top
 ```
 
@@ -513,12 +514,13 @@ then `ff`) label the last rows when nothing deeper is needed, so every row gets
 a label. Once the first keys of a longer label are typed, the labels they rule
 out go dim.
 
-With `hint_order: nearest`, labels go out from the row of the window's own
-agent instead: the row above gets the first key, the row below the second, then
-the second row above, and so on, counting labeled rows only. Its neighbors
-get the simplest keys wherever it sits in the list, though a row's label then
-depends on where the focus is. A window without an agent of its own labels top
-to bottom.
+With `hint_order: bottom`, labels go up from the last row, for a list worked on
+at its end. With `hint_order: nearest`, labels go out from the row of the
+window's own agent instead: the row above gets the first key, the row below the
+second, then the second row above, and so on, counting labeled rows only. Its
+neighbors get the simplest keys wherever it sits in the list, though a row's
+label then depends on where the focus is. A window without an agent of its own
+labels top to bottom.
 
 With `hint_prefix_keys: ""`, keys from the end of `hint_keys` start two-key
 labels instead, as few as fit every row, so the rows on top keep a single key.
