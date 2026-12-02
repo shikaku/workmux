@@ -553,7 +553,7 @@ pub enum SidebarHintOrder {
     /// Top to bottom: a row keeps its label wherever the focus is.
     #[default]
     Top,
-    /// Out from the row of the sidebar's own agent, below before above: the
+    /// Out from the row of the sidebar's own agent, above before below: the
     /// neighbors get the simplest keys.
     Nearest,
 }
