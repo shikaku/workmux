@@ -48,11 +48,12 @@ pub(crate) const DEFAULT_KEYS: &str = "1234qwerasdfzxcv";
 /// Prefix keys used when the config sets none.
 pub(crate) const DEFAULT_PREFIX_KEYS: &str = "f";
 
-/// Each key of `set` once, without blanks.
+/// Each key of `set` once, without blanks. `;` is left out: it starts the
+/// labels over, and `workmux sidebar hint` sends it while they are up.
 fn unique_keys(set: &str) -> Vec<char> {
     let mut keys: Vec<char> = Vec::new();
     for key in set.chars() {
-        if !key.is_whitespace() && !key.is_control() && !keys.contains(&key) {
+        if !key.is_whitespace() && !key.is_control() && key != ';' && !keys.contains(&key) {
             keys.push(key);
         }
     }
@@ -336,6 +337,7 @@ mod tests {
     #[test]
     fn configured_keys_are_deduplicated_and_never_too_few() {
         assert_eq!(parse_keys(Some("a d a q")), keys("adq"));
+        assert_eq!(parse_keys(Some("a;d")), keys("ad"));
         assert_eq!(parse_keys(Some("x")), keys(DEFAULT_KEYS));
         assert_eq!(parse_keys(None), keys(DEFAULT_KEYS));
     }
