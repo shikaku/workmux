@@ -2,10 +2,11 @@
 //! label on every row the selection can rest on; typing one goes to that
 //! agent, or unfolds that group and labels what it shows.
 //!
-//! Labels are single keys while the keys go round. For more rows, keys from
-//! the end of the set become prefixes of two-key labels, as few as fit all
-//! rows, so the rows on top keep one key. With `k` keys at most `k * k` rows
-//! get a label.
+//! Labels are single keys while the keys go round. For more rows, prefix
+//! keys (`hint_prefix_keys`) start two-key labels: each prefix before every
+//! single key, in order, so the second round repeats the first. Prefix keys
+//! never label a row alone. With no prefix keys, keys from the end of the set
+//! become prefixes instead, as few as fit all rows.
 
 /// What a label leads to. Agents are kept by pane and toggles by group, so a
 /// label stays on its row while snapshots rebuild the list.
@@ -37,27 +38,91 @@ pub(crate) enum HintKey {
     Miss,
 }
 
-/// Keys used when the config sets none: the home row.
-pub(crate) const DEFAULT_KEYS: &str = "asdfghjkl";
+/// Keys used when the config sets none: the left hand, keyboard rows top to
+/// bottom, so rows down the list go down the keyboard.
+pub(crate) const DEFAULT_KEYS: &str = "1234qwerasdfzxcv";
 
-/// The keys of a configured set: each once, without blanks. Fewer than two
-/// keys cannot label more than one row, so the default set is used instead.
-pub(crate) fn parse_keys(configured: Option<&str>) -> Vec<char> {
+/// Prefix keys used when the config sets none.
+pub(crate) const DEFAULT_PREFIX_KEYS: &str = "f";
+
+/// Each key of `set` once, without blanks.
+fn unique_keys(set: &str) -> Vec<char> {
     let mut keys: Vec<char> = Vec::new();
-    for key in configured.unwrap_or(DEFAULT_KEYS).chars() {
+    for key in set.chars() {
         if !key.is_whitespace() && !key.is_control() && !keys.contains(&key) {
             keys.push(key);
         }
     }
+    keys
+}
+
+/// The keys of a configured set: each once, without blanks. Fewer than two
+/// keys cannot label more than one row, so the default set is used instead.
+pub(crate) fn parse_keys(configured: Option<&str>) -> Vec<char> {
+    let keys = unique_keys(configured.unwrap_or(DEFAULT_KEYS));
     if keys.len() < 2 {
         return DEFAULT_KEYS.chars().collect();
     }
     keys
 }
 
-/// Labels for `count` rows in order; the list is shorter when the keys cannot
-/// label them all.
-pub(crate) fn assign(keys: &[char], count: usize) -> Vec<String> {
+/// Keys of the jump labels.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) struct HintKeys {
+    /// Keys that label a row alone, in the order rows get them.
+    singles: Vec<char>,
+    /// Keys that only start two-key labels.
+    prefixes: Vec<char>,
+}
+
+impl HintKeys {
+    /// `keys` and `prefixes` as configured. A prefix key leaves the singles;
+    /// when fewer than two singles would remain, the prefixes are dropped.
+    pub(crate) fn parse(keys: Option<&str>, prefixes: Option<&str>) -> Self {
+        let all = parse_keys(keys);
+        let prefixes = unique_keys(prefixes.unwrap_or(DEFAULT_PREFIX_KEYS));
+        let singles: Vec<char> = all
+            .iter()
+            .copied()
+            .filter(|key| !prefixes.contains(key))
+            .collect();
+        if singles.len() < 2 {
+            return Self {
+                singles: all,
+                prefixes: Vec::new(),
+            };
+        }
+        Self { singles, prefixes }
+    }
+
+    /// Labels for `count` rows in order; the list is shorter when the keys
+    /// cannot label them all.
+    pub(crate) fn assign(&self, count: usize) -> Vec<String> {
+        if self.prefixes.is_empty() {
+            return assign(&self.singles, count);
+        }
+        let mut labels: Vec<String> = self.singles.iter().map(char::to_string).collect();
+        for first in &self.prefixes {
+            for second in &self.singles {
+                labels.push(format!("{first}{second}"));
+            }
+        }
+        labels.truncate(count);
+        labels
+    }
+}
+
+impl Default for HintKeys {
+    fn default() -> Self {
+        Self::parse(None, None)
+    }
+}
+
+/// Labels for `count` rows with no prefix keys: keys from the end of the
+/// set become prefixes, as few as fit every row, so the rows on top keep one
+/// key. With `k` keys at most `k * k` rows get a label. The list is shorter
+/// when the keys cannot label them all.
+fn assign(keys: &[char], count: usize) -> Vec<String> {
     let k = keys.len();
     if k == 0 {
         return Vec::new();
@@ -88,11 +153,11 @@ pub(crate) struct HintMode {
 
 impl HintMode {
     pub(crate) fn new(
-        keys: &[char],
+        keys: &HintKeys,
         targets: Vec<HintTarget>,
         return_pane: Option<String>,
     ) -> Self {
-        let labels = assign(keys, targets.len());
+        let labels = keys.assign(targets.len());
         Self {
             labels: targets.into_iter().zip(labels).collect(),
             typed: None,
@@ -105,7 +170,7 @@ impl HintMode {
     }
 
     /// Label a new set of targets, keeping the way back.
-    pub(crate) fn relabel(&mut self, keys: &[char], targets: Vec<HintTarget>) {
+    pub(crate) fn relabel(&mut self, keys: &HintKeys, targets: Vec<HintTarget>) {
         let return_pane = self.return_pane.take();
         *self = Self::new(keys, targets, return_pane);
     }
@@ -148,6 +213,46 @@ mod tests {
         set.chars().collect()
     }
 
+    /// A set whose own keys turn into prefixes as needed.
+    fn no_prefix(set: &str) -> HintKeys {
+        HintKeys::parse(Some(set), Some(""))
+    }
+
+    fn labels(set: &[&str]) -> Vec<String> {
+        set.iter().map(|label| label.to_string()).collect()
+    }
+
+    #[test]
+    fn default_labels_go_down_the_left_hand_then_start_with_f() {
+        assert_eq!(
+            HintKeys::default().assign(17),
+            labels(&[
+                "1", "2", "3", "4", "q", "w", "e", "r", "a", "s", "d", "z", "x", "c", "v", "f1",
+                "f2"
+            ])
+        );
+    }
+
+    #[test]
+    fn prefix_keys_repeat_the_singles_after_them() {
+        let keys = HintKeys::parse(Some("123qweasdzxc"), Some("d"));
+        assert_eq!(
+            keys.assign(14),
+            labels(&[
+                "1", "2", "3", "q", "w", "e", "a", "s", "z", "x", "c", "d1", "d2", "d3"
+            ])
+        );
+        // 11 singles and 11 pairs; rows past them get none.
+        assert_eq!(keys.assign(30).len(), 22);
+        assert_eq!(keys.assign(30).last().map(String::as_str), Some("dc"));
+    }
+
+    #[test]
+    fn prefix_keys_that_leave_too_few_singles_are_dropped() {
+        let keys = HintKeys::parse(Some("ab"), Some("a"));
+        assert_eq!(keys.assign(3), labels(&["a", "ba", "bb"]));
+    }
+
     #[test]
     fn single_keys_while_they_go_round() {
         assert_eq!(assign(&keys("abc"), 2), ["a", "b"]);
@@ -182,14 +287,14 @@ mod tests {
 
     #[test]
     fn a_single_key_chooses_at_once() {
-        let mut mode = HintMode::new(&keys("ab"), vec![agent("%1"), agent("%2")], None);
+        let mut mode = HintMode::new(&no_prefix("ab"), vec![agent("%1"), agent("%2")], None);
         assert_eq!(mode.press('b'), HintKey::Chosen(agent("%2")));
     }
 
     #[test]
     fn a_pair_waits_for_its_second_key() {
         let targets = vec![agent("%1"), agent("%2"), agent("%3")];
-        let mut mode = HintMode::new(&keys("ab"), targets, None);
+        let mut mode = HintMode::new(&no_prefix("ab"), targets, None);
         assert_eq!(mode.label_of(&agent("%2")), Some(("ba", LabelState::Open)));
 
         assert_eq!(mode.press('b'), HintKey::Pending);
@@ -204,7 +309,7 @@ mod tests {
     #[test]
     fn an_unknown_key_misses() {
         let targets = vec![agent("%1"), agent("%2"), agent("%3")];
-        let mut mode = HintMode::new(&keys("ab"), targets, None);
+        let mut mode = HintMode::new(&no_prefix("ab"), targets, None);
         assert_eq!(mode.press('x'), HintKey::Miss);
         assert_eq!(mode.press('b'), HintKey::Pending);
         assert_eq!(mode.press('x'), HintKey::Miss);
@@ -212,9 +317,9 @@ mod tests {
 
     #[test]
     fn relabeling_keeps_the_way_back() {
-        let mut mode = HintMode::new(&keys("ab"), vec![agent("%1")], Some("%9".into()));
+        let mut mode = HintMode::new(&no_prefix("ab"), vec![agent("%1")], Some("%9".into()));
         mode.relabel(
-            &keys("ab"),
+            &no_prefix("ab"),
             vec![HintTarget::Toggle("SEO".into()), agent("%1")],
         );
         assert_eq!(mode.return_pane.as_deref(), Some("%9"));

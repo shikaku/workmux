@@ -661,9 +661,15 @@ pub struct SidebarConfig {
     pub session_order_file: Option<String>,
 
     /// Fork: keys of the jump labels `workmux sidebar hint` and `;` show, in
-    /// the order rows get them. Keys from the end of the set prefix two-key
-    /// labels when there are more rows than keys. Default: "asdfghjkl".
+    /// the order rows get them. Default: "1234qwerasdfzxcv" (the left hand,
+    /// keyboard rows top to bottom).
     pub hint_keys: Option<String>,
+
+    /// Fork: keys that only start two-key labels, for rows past the single
+    /// keys: each one before every single key in `hint_keys` order. They never
+    /// label a row alone. Empty: keys from the end of `hint_keys` become
+    /// prefixes as needed. Default: "f".
+    pub hint_prefix_keys: Option<String>,
 }
 
 impl SidebarConfig {
@@ -679,9 +685,12 @@ impl SidebarConfig {
         self.dim_stale.unwrap_or(true)
     }
 
-    /// Keys of the jump labels, each once.
-    pub fn hint_keys(&self) -> Vec<char> {
-        crate::command::sidebar::hint::parse_keys(self.hint_keys.as_deref())
+    /// Keys of the jump labels.
+    pub fn hint_keys(&self) -> crate::command::sidebar::hint::HintKeys {
+        crate::command::sidebar::hint::HintKeys::parse(
+            self.hint_keys.as_deref(),
+            self.hint_prefix_keys.as_deref(),
+        )
     }
 
     pub fn session_order_file(&self) -> Option<PathBuf> {
@@ -3471,6 +3480,11 @@ impl Config {
                 .hint_keys
                 .clone()
                 .or(self.sidebar.hint_keys.clone()),
+            hint_prefix_keys: project
+                .sidebar
+                .hint_prefix_keys
+                .clone()
+                .or(self.sidebar.hint_prefix_keys.clone()),
         };
 
         // Sandbox config: per-field override with nested struct merging
