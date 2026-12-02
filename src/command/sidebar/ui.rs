@@ -1274,10 +1274,11 @@ fn status_counts<'a>(
 }
 
 /// Chevron showing whether a toggle's agents are visible.
-/// Fork: a row's jump label, two columns wide, while hint mode is on. Once
-/// the first key of a pair is typed, the labels it rules out go dim, and
-/// those it starts keep it dim before the key still to come.
-fn hint_label_spans(app: &SidebarApp, row: usize) -> Option<Vec<Span<'static>>> {
+/// Fork: a row's jump label while hint mode is on, padded to `min_width`
+/// columns. Once the first keys of longer labels are typed, the labels they
+/// rule out go dim, and those they start keep them dim before the keys still
+/// to come.
+fn hint_label_spans(app: &SidebarApp, row: usize, min_width: usize) -> Option<Vec<Span<'static>>> {
     let (label, state) = app.hint_label(row)?;
     let bright = Style::default()
         .fg(app.palette.keycap)
@@ -1288,23 +1289,21 @@ fn hint_label_spans(app: &SidebarApp, row: usize) -> Option<Vec<Span<'static>>> 
     let mut spans = match state {
         LabelState::Open => vec![Span::styled(label.to_string(), bright)],
         LabelState::Out => vec![Span::styled(label.to_string(), dim)],
-        LabelState::Started => {
-            let split = label.chars().next().map_or(0, char::len_utf8);
-            vec![
-                Span::styled(label[..split].to_string(), dim),
-                Span::styled(label[split..].to_string(), bright),
-            ]
-        }
+        LabelState::Started(split) => vec![
+            Span::styled(label[..split].to_string(), dim),
+            Span::styled(label[split..].to_string(), bright),
+        ],
     };
     let width = display_width(label);
-    if width < 2 {
-        spans.push(Span::raw(" ".repeat(2 - width)));
+    if width < min_width {
+        spans.push(Span::raw(" ".repeat(min_width - width)));
     }
     Some(spans)
 }
 
-/// Fork: put a jump label over the first two columns of a line. The label
-/// takes the line's background where it has none of its own.
+/// Fork: put a jump label over the first two columns of a line (a longer one
+/// pushes the rest along). The label takes the line's background where it
+/// has none of its own.
 fn overlay_label(spans: Vec<Span<'static>>, label: Vec<Span<'static>>) -> Vec<Span<'static>> {
     let bg = spans.first().and_then(|span| span.style.bg);
     let mut out: Vec<Span<'static>> = label
@@ -1346,7 +1345,7 @@ fn overlay_label(spans: Vec<Span<'static>>, label: Vec<Span<'static>>) -> Vec<Sp
 
 /// Fork: `line` with the jump label of `row` over its start, if it has one.
 fn with_hint_label(app: &SidebarApp, row: usize, line: Line<'static>) -> Line<'static> {
-    match hint_label_spans(app, row) {
+    match hint_label_spans(app, row, 2) {
         Some(label) => {
             let style = line.style;
             let alignment = line.alignment;
@@ -1471,7 +1470,7 @@ fn render_compact_list(f: &mut Frame, app: &mut SidebarApp, area: Rect) {
                     width.saturating_sub(indent.len()),
                     &render_options,
                 ));
-                if let Some(label) = hint_label_spans(app, row_idx) {
+                if let Some(label) = hint_label_spans(app, row_idx, 2) {
                     spans = overlay_label(spans, label);
                 }
 
@@ -1876,14 +1875,22 @@ fn render_tile_list(f: &mut Frame, app: &mut SidebarApp, area: Rect) {
                 }
                 visible_lines += 1;
 
+                // Fork: a jump label takes the icon's place; a three-key one
+                // takes the blank after the stripe too, so the body stays put.
+                let label = if line_idx == 0 {
+                    hint_label_spans(app, row_idx, 2)
+                } else {
+                    None
+                };
+                let label_width = label.as_ref().map_or(0, |spans| {
+                    spans.iter().map(|span| display_width(&span.content)).sum()
+                });
+                let stripe = if label_width > 2 { "▌" } else { "▌ " };
                 let mut line_spans: Vec<Span> =
-                    vec![Span::styled("▌ ", stripe_bg_style), Span::raw(indent)];
+                    vec![Span::styled(stripe, stripe_bg_style), Span::raw(indent)];
 
                 // Chrome: icon column (status icon on line 1, blank on lines 2+).
-                // Fork: a jump label takes the icon's place.
-                if line_idx == 0
-                    && let Some(label) = hint_label_spans(app, row_idx)
-                {
+                if let Some(label) = label {
                     line_spans.extend(label);
                 } else if line_idx == 0 {
                     for (text, style) in &ctx.status_icon_spans {
@@ -3085,6 +3092,37 @@ mod tests {
 
     /// Fork: the labels take the status icon's place, and the footer says how
     /// to leave.
+    /// Fork: a three-key label takes the blank after the stripe, so the
+    /// name stays in its column.
+    #[test]
+    fn a_three_key_label_keeps_the_tile_body_in_place() {
+        let mut app = tile_fixture();
+        app.layout_mode = SidebarLayoutMode::Tiles;
+        // a b, fa fb, then ffa ffb for the six agents.
+        app.hint_keys = super::super::hint::HintKeys::parse(Some("ab"), Some("f"));
+        // No agent of the sidebar's own window, so all six get a label.
+        app.host_agent_idx = None;
+        app.rebuild_rows();
+        app.start_hint(None);
+
+        let backend = TestBackend::new(30, 30);
+        let mut terminal = Terminal::new(backend).unwrap();
+        terminal.draw(|f| render_sidebar(f, &mut app)).unwrap();
+        let buffer = terminal.backend().buffer();
+        let lines: Vec<String> = (0..30)
+            .map(|y| (0..30).map(|x| buffer[(x, y)].symbol()).collect::<String>())
+            .collect();
+
+        assert!(
+            lines.iter().any(|l| l.starts_with("▌ a  auth-refresh")),
+            "{lines:#?}"
+        );
+        assert!(
+            lines.iter().any(|l| l.starts_with("▌ffa ios-refactor-ui")),
+            "{lines:#?}"
+        );
+    }
+
     #[test]
     fn hint_labels_replace_the_status_icon_in_every_vertical_layout() {
         for layout in [SidebarLayoutMode::Tiles, SidebarLayoutMode::Compact] {

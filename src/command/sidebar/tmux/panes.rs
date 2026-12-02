@@ -7,6 +7,7 @@ use crate::config::SidebarPosition;
 
 use super::super::app::HostIdentity;
 use super::super::daemon_ctrl::kill_daemon;
+use super::super::hint::HintReturn;
 use super::super::host::TmuxHost;
 use super::super::read_sidebar_position;
 use super::hooks::remove_hooks;
@@ -16,6 +17,8 @@ use super::{SIDEBAR_ROLE_VALUE, SidebarScope};
 const PENDING_SELECTION_OPTION: &str = "@workmux_sidebar_pending_selection";
 /// Fork: the pane `workmux sidebar hint` focused the sidebar from.
 const HINT_RETURN_OPTION: &str = "@workmux_sidebar_hint_return";
+/// Marks a way back to a pane the window was zoomed on.
+const HINT_RETURN_ZOOMED: &str = "zoomed";
 
 fn parse_window_panes(output: &str) -> (Option<&str>, Option<&str>) {
     let mut sidebar_pane_id = None;
@@ -164,18 +167,20 @@ pub(crate) fn take_pending_selection(tmux: &TmuxHost, sidebar_pane_id: &str) -> 
 pub(crate) fn start_hint(tmux: &TmuxHost) -> Result<()> {
     let window_id = super::current_window(tmux)?;
     let caller = std::env::var("TMUX_PANE").ok();
-    let current_pane = tmux
+    let caller_state = tmux
         .cmd()
         .args(&[
             "display-message",
             "-p",
             "-t",
             caller.as_deref().unwrap_or(&window_id),
-            "#{pane_id}",
+            "#{pane_id} #{window_zoomed_flag}",
         ])
-        .run_and_capture_stdout()?
-        .trim()
-        .to_string();
+        .run_and_capture_stdout()?;
+    let mut caller_state = caller_state.split_whitespace();
+    let current_pane = caller_state.next().unwrap_or_default().to_string();
+    // Focusing the sidebar unzooms the window; the way back zooms it again.
+    let zoomed = caller_state.next() == Some("1");
     let Some(sidebar_pane_id) = find_sidebar_pane_in_window(tmux, &window_id)? else {
         tmux.cmd()
             .args(&["display-message", "workmux: no sidebar in this window"])
@@ -183,6 +188,11 @@ pub(crate) fn start_hint(tmux: &TmuxHost) -> Result<()> {
         return Ok(());
     };
     if current_pane != sidebar_pane_id {
+        let way_back = if zoomed {
+            format!("{current_pane} {HINT_RETURN_ZOOMED}")
+        } else {
+            current_pane.clone()
+        };
         tmux.cmd()
             .args(&[
                 "set-option",
@@ -190,7 +200,7 @@ pub(crate) fn start_hint(tmux: &TmuxHost) -> Result<()> {
                 "-t",
                 &sidebar_pane_id,
                 HINT_RETURN_OPTION,
-                &current_pane,
+                &way_back,
             ])
             .run()?;
         tmux.cmd()
@@ -205,8 +215,8 @@ pub(crate) fn start_hint(tmux: &TmuxHost) -> Result<()> {
 }
 
 /// Fork: take the pane `start_hint` left on a sidebar.
-pub(crate) fn take_hint_return(tmux: &TmuxHost, sidebar_pane_id: &str) -> Option<String> {
-    let pane = tmux
+pub(crate) fn take_hint_return(tmux: &TmuxHost, sidebar_pane_id: &str) -> Option<HintReturn> {
+    let way_back = tmux
         .cmd()
         .args(&[
             "show-option",
@@ -217,8 +227,13 @@ pub(crate) fn take_hint_return(tmux: &TmuxHost, sidebar_pane_id: &str) -> Option
         ])
         .run_and_capture_stdout()
         .ok()
-        .map(|value| value.trim().to_string())
-        .filter(|value| !value.is_empty());
+        .and_then(|value| {
+            let mut parts = value.split_whitespace();
+            Some(HintReturn {
+                pane_id: parts.next()?.to_string(),
+                zoomed: parts.next() == Some(HINT_RETURN_ZOOMED),
+            })
+        });
     let _ = tmux
         .cmd()
         .args(&[
@@ -229,7 +244,7 @@ pub(crate) fn take_hint_return(tmux: &TmuxHost, sidebar_pane_id: &str) -> Option
             HINT_RETURN_OPTION,
         ])
         .run();
-    pane
+    way_back
 }
 
 /// Create a sidebar pane in a specific window (idempotent).

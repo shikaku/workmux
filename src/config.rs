@@ -665,10 +665,11 @@ pub struct SidebarConfig {
     /// keyboard rows top to bottom).
     pub hint_keys: Option<String>,
 
-    /// Fork: keys that only start two-key labels, for rows past the single
-    /// keys: each one before every single key in `hint_keys` order. They never
-    /// label a row alone. Empty: keys from the end of `hint_keys` become
-    /// prefixes as needed. Default: "f".
+    /// Fork: keys that only start longer labels, for rows past the single
+    /// keys, a level at a time: each one before every single key in
+    /// `hint_keys` order (`f1`), then two of them (`ff1`), as deep as the rows
+    /// need. Empty: keys from the end of `hint_keys` become prefixes of
+    /// two-key labels as needed. Default: "f".
     pub hint_prefix_keys: Option<String>,
 }
 

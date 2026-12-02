@@ -94,6 +94,36 @@ def test_hint_jumps_to_a_labeled_agent_and_esc_goes_back(
             assert poll_until(lambda: active_pane(runner) == runner, timeout=5)
             assert poll_until(lambda: "esc" not in screen().splitlines()[-1])
 
+            # Run twice, the labels start over instead of going away.
+            run("sidebar", "hint")
+            assert poll_until(lambda: labeled("x", "beta"), timeout=5), screen()
+            run("sidebar", "hint")
+            assert poll_until(lambda: "esc" in screen().splitlines()[-1], timeout=5), (
+                screen()
+            )
+            assert labeled("x", "beta"), screen()
+            env.tmux(["send-keys", "-t", sidebar, "Escape"])
+            assert poll_until(lambda: active_pane(runner) == runner, timeout=5)
+
+            # A window zoomed on its pane is zoomed again on the way back.
+            def zoomed() -> bool:
+                return (
+                    env.tmux(
+                        ["display-message", "-p", "-t", runner, "#{window_zoomed_flag}"]
+                    ).stdout.strip()
+                    == "1"
+                )
+
+            env.tmux(["resize-pane", "-Z", "-t", runner])
+            assert zoomed()
+            run("sidebar", "hint")
+            assert poll_until(lambda: labeled("x", "beta"), timeout=5), screen()
+            assert not zoomed()
+            env.tmux(["send-keys", "-t", sidebar, "Escape"])
+            assert poll_until(zoomed, timeout=5)
+            assert active_pane(runner) == runner
+            env.tmux(["resize-pane", "-Z", "-t", runner])
+
             # A label goes to its agent, in another window.
             run("sidebar", "hint")
             assert poll_until(lambda: labeled("x", "beta"), timeout=5), screen()

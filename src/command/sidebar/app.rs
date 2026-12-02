@@ -24,7 +24,7 @@ use crate::multiplexer::{AgentPane, Multiplexer};
 
 use crate::ui::theme::ThemePalette;
 
-use super::hint::{HintKey, HintMode, HintTarget, LabelState};
+use super::hint::{HintKey, HintMode, HintReturn, HintTarget, LabelState};
 use super::host::{FocusOutcome, SidebarHost};
 use super::preferences::GroupingOverride;
 use super::snapshot::SidebarSnapshot;
@@ -335,7 +335,7 @@ pub struct SidebarApp {
     /// Fork: jump labels on show, while hint mode is on.
     pub hint: Option<HintMode>,
     /// Fork: keys of the jump labels.
-    hint_keys: super::hint::HintKeys,
+    pub(super) hint_keys: super::hint::HintKeys,
     /// Area where the list was last rendered (for mouse hit testing)
     pub list_area: Rect,
     /// Band of the group header pinned above the list in the last frame;
@@ -613,9 +613,12 @@ impl SidebarApp {
             .map(|identity| snapshot.active_pane_ids.contains(&identity.pane_id));
         let sidebar_became_active = host_sidebar_active == Some(true) && !self.host_sidebar_active;
         // Fork: labels are for the keys typed here; once the focus leaves
-        // the sidebar they would wait for nothing.
-        if self.host_sidebar_active && host_sidebar_active == Some(false) {
-            self.hint = None;
+        // the sidebar they would wait for nothing. A snapshot from before
+        // the focus came here does not count.
+        match (self.hint.as_mut(), host_sidebar_active) {
+            (Some(hint), Some(true)) => hint.focused = true,
+            (Some(hint), Some(false)) if hint.focused => self.hint = None,
+            _ => {}
         }
         self.host_sidebar_active = host_sidebar_active.unwrap_or(false);
 
@@ -1453,10 +1456,13 @@ impl SidebarApp {
     }
 
     pub fn focus_selected(&mut self) {
-        let Some(agent) = self
-            .selected_agent_idx()
-            .and_then(|idx| self.agents.get(idx))
-        else {
+        if let Some(idx) = self.selected_agent_idx() {
+            self.focus_agent(idx);
+        }
+    }
+
+    fn focus_agent(&mut self, idx: usize) {
+        let Some(agent) = self.agents.get(idx) else {
             return;
         };
         if let Some(remote) = agent.remote.as_ref().filter(|remote| !remote.attached) {
@@ -1470,14 +1476,23 @@ impl SidebarApp {
     // ── Fork: jump labels ──────────────────────────────────────────────
 
     /// What a label on `row` would lead to: an agent, or the toggle of a
-    /// folded group. Headers, stacks and rules get none.
+    /// folded group. Headers, stacks, rules and the toggles of unfolded
+    /// groups get none: folding back is no jump, and labels are scarce.
     pub fn hint_target_of_row(&self, row: usize) -> Option<HintTarget> {
         match self.rows.get(row)? {
             SidebarRow::Agent(idx) => {
                 Some(HintTarget::Agent(self.agents.get(*idx)?.pane_id.clone()))
             }
-            SidebarRow::StaleTail { group, .. } => Some(HintTarget::Toggle(group.clone())),
-            SidebarRow::StaleGroup { label, .. } => Some(HintTarget::Toggle(label.clone())),
+            SidebarRow::StaleTail {
+                group,
+                expanded: false,
+                ..
+            } => Some(HintTarget::Toggle(group.clone())),
+            SidebarRow::StaleGroup {
+                label,
+                expanded: false,
+                ..
+            } => Some(HintTarget::Toggle(label.clone())),
             _ => None,
         }
     }
@@ -1504,7 +1519,7 @@ impl SidebarApp {
 
     /// Label the rows. `return_pane` gets the focus back when the mode is
     /// left without a jump. The bar along the top has no room for labels.
-    pub fn start_hint(&mut self, return_pane: Option<String>) {
+    pub fn start_hint(&mut self, return_pane: Option<HintReturn>) {
         self.show_help = false;
         self.pending_exit = false;
         let targets = self.hint_targets();
@@ -1518,12 +1533,15 @@ impl SidebarApp {
     }
 
     /// `;` in the sidebar, typed or sent by `workmux sidebar hint`, which
-    /// leaves the pane to go back to on the sidebar's pane.
+    /// leaves the pane to go back to on the sidebar's pane. Labels already up
+    /// start over, keeping their way back unless a new one came.
     pub fn start_hint_from_key(&mut self) {
+        let previous = self.hint.take().and_then(|hint| hint.return_pane);
         let return_pane = self
             .host_identity
             .as_ref()
-            .and_then(|identity| self.host.take_hint_return(identity));
+            .and_then(|identity| self.host.take_hint_return(identity))
+            .or(previous);
         self.start_hint(return_pane);
     }
 
@@ -1537,12 +1555,17 @@ impl SidebarApp {
             HintKey::Pending => {}
             HintKey::Miss => self.cancel_hint(),
             HintKey::Chosen(HintTarget::Agent(pane_id)) => {
+                // Gone since the labels came up: back where they came from.
+                let Some(idx) = self.agents.iter().position(|a| a.pane_id == pane_id) else {
+                    self.cancel_hint();
+                    return;
+                };
                 self.hint = None;
-                if let Some(idx) = self.agents.iter().position(|a| a.pane_id == pane_id) {
-                    self.selection_mode = SelectionMode::Manual;
-                    self.select_agent(Some(idx));
-                    self.focus_selected();
-                }
+                self.selection_mode = SelectionMode::Manual;
+                self.select_agent(Some(idx));
+                // By pane, not by the selection: a group folded since may
+                // have left the agent no row to select.
+                self.focus_agent(idx);
             }
             HintKey::Chosen(HintTarget::Toggle(group)) => {
                 self.toggle_group(&group);
@@ -1560,9 +1583,10 @@ impl SidebarApp {
         let Some(hint) = self.hint.take() else {
             return;
         };
-        if let Some(pane_id) = hint.return_pane
-            && let Err(error) = self.host.refocus_in_window(self.mux.as_ref(), &pane_id)
+        if let Some(back) = hint.return_pane
+            && let Err(error) = self.host.refocus_in_window(self.mux.as_ref(), &back)
         {
+            let pane_id = back.pane_id;
             warn!(%error, %pane_id, "failed to give the focus back after jump labels");
         }
     }
@@ -2948,8 +2972,8 @@ mod grouping_tests {
                     .to_string()
             })
             .collect();
-        // The agent, the group's toggle and its two agents: one prefix key.
-        assert_eq!(labeled, ["a", "s", "da", "ds"]);
+        // The agent and the group's two agents; the unfolded toggle has none.
+        assert_eq!(labeled, ["a", "s", "d"]);
     }
 
     #[test]
@@ -2987,6 +3011,53 @@ mod grouping_tests {
         assert!(app.hint.is_some());
 
         app.apply_snapshot(unfocused());
+        assert!(app.hint.is_none());
+    }
+
+    #[test]
+    fn hint_labels_outlive_a_snapshot_from_before_the_focus_came() {
+        let mut app = hint_app();
+        app.host_identity = Some(HostIdentity {
+            session_name: "alpha".into(),
+            session_id: "$1".into(),
+            window_id: "@9".into(),
+            pane_id: "%9".into(),
+        });
+        let unfocused = || {
+            folding_snapshot(
+                Some(SidebarGroupBy::Project),
+                vec![active(agent("%1", "api", "alpha"))],
+            )
+        };
+        // The sidebar had the focus before, left it, and the snapshot saying
+        // so arrives only after `workmux sidebar hint` brought it back.
+        app.host_sidebar_active = true;
+        app.start_hint(None);
+        app.apply_snapshot(unfocused());
+        assert!(app.hint.is_some());
+    }
+
+    #[test]
+    fn hint_labels_start_over_and_keep_their_way_back() {
+        let mut app = hint_app();
+        let back = HintReturn {
+            pane_id: "%9".into(),
+            zoomed: false,
+        };
+        // No tmux here: no host identity to read a new way back from.
+        app.start_hint(Some(back.clone()));
+        app.start_hint_from_key();
+        assert_eq!(app.hint.as_ref().unwrap().return_pane, Some(back));
+    }
+
+    #[test]
+    fn a_label_of_an_agent_gone_since_leaves_the_mode() {
+        let mut app = hint_app();
+        app.start_hint(None);
+        app.agents.retain(|agent| agent.pane_id != "%1");
+
+        app.hint_key(Some('a'));
+
         assert!(app.hint.is_none());
     }
 
