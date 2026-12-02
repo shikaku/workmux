@@ -3103,10 +3103,10 @@ mod tests {
                 .collect();
 
             let first = match layout {
-                SidebarLayoutMode::Tiles => "▌ a  auth-refresh",
-                SidebarLayoutMode::Compact => " a  auth-refresh",
+                SidebarLayoutMode::Tiles => "▌ 1  auth-refresh",
+                SidebarLayoutMode::Compact => " 1  auth-refresh",
             };
-            let second = first.replace("a  auth-refresh", "s  rate-limit");
+            let second = first.replace("1  auth-refresh", "2  rate-limit");
             assert!(
                 lines.iter().any(|l| l.starts_with(first)),
                 "{layout:?}: {lines:#?}"

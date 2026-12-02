@@ -81,10 +81,13 @@ def test_hint_jumps_to_a_labeled_agent_and_esc_goes_back(
                 lambda: "alpha" in screen() and "beta" in screen(), timeout=10
             )
 
-            # Esc gives the focus back to the pane the labels came from.
+            # Esc gives the focus back to the pane the labels came from. The
+            # agent of this window gets no label: the first one goes to beta.
             run("sidebar", "hint")
-            assert poll_until(
-                lambda: labeled("x", "alpha") and labeled("y", "beta"), timeout=5
+            assert poll_until(lambda: labeled("x", "beta"), timeout=5), screen()
+            assert not any(
+                line.startswith(("▌ x", "▌ y")) and "alpha" in line
+                for line in screen().splitlines()
             ), screen()
             assert active_pane(runner) == sidebar
             env.tmux(["send-keys", "-t", sidebar, "Escape"])
@@ -93,8 +96,8 @@ def test_hint_jumps_to_a_labeled_agent_and_esc_goes_back(
 
             # A label goes to its agent, in another window.
             run("sidebar", "hint")
-            assert poll_until(lambda: labeled("y", "beta"), timeout=5), screen()
-            env.tmux(["send-keys", "-t", sidebar, "y"])
+            assert poll_until(lambda: labeled("x", "beta"), timeout=5), screen()
+            env.tmux(["send-keys", "-t", sidebar, "x"])
             assert poll_until(
                 lambda: (
                     env.tmux(

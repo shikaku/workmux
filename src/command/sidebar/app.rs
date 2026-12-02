@@ -335,7 +335,7 @@ pub struct SidebarApp {
     /// Fork: jump labels on show, while hint mode is on.
     pub hint: Option<HintMode>,
     /// Fork: keys of the jump labels.
-    hint_keys: Vec<char>,
+    hint_keys: super::hint::HintKeys,
     /// Area where the list was last rendered (for mouse hit testing)
     pub list_area: Rect,
     /// Band of the group header pinned above the list in the last frame;
@@ -436,7 +436,7 @@ impl SidebarApp {
             layout_mode: SidebarLayoutMode::Compact,
             enter_action: SidebarEnterAction::Focus,
             hint: None,
-            hint_keys: super::hint::parse_keys(None),
+            hint_keys: super::hint::HintKeys::default(),
             list_area: Rect::default(),
             pinned_header_area: Rect::default(),
             window_prefix: "wm-".to_string(),
@@ -1482,11 +1482,17 @@ impl SidebarApp {
         }
     }
 
-    /// Every row the selection can rest on, in row order.
+    /// Every row the selection can rest on, in row order, but the agent of
+    /// the sidebar's own window: the labels lead away from it.
     fn hint_targets(&self) -> Vec<HintTarget> {
+        let host = self
+            .host_agent_idx
+            .and_then(|idx| self.agents.get(idx))
+            .map(|agent| HintTarget::Agent(agent.pane_id.clone()));
         self.selectable_rows()
             .into_iter()
             .filter_map(|row| self.hint_target_of_row(row))
+            .filter(|target| Some(target) != host.as_ref())
             .collect()
     }
 
@@ -2883,7 +2889,7 @@ mod grouping_tests {
     /// Fork: a live group, then a group folded whole.
     fn hint_app() -> SidebarApp {
         let mut app = app();
-        app.hint_keys = vec!['a', 's', 'd'];
+        app.hint_keys = super::super::hint::HintKeys::parse(Some("asd"), Some(""));
         app.apply_snapshot(folding_snapshot(
             Some(SidebarGroupBy::Project),
             vec![
@@ -2905,6 +2911,19 @@ mod grouping_tests {
             .collect();
         // Header, agent, STALE rule, folded group
         assert_eq!(labels, [None, Some("a".into()), None, Some("s".into())]);
+    }
+
+    #[test]
+    fn hint_leaves_the_agent_of_its_own_window_unlabeled() {
+        let mut app = hint_app();
+        app.host_agent_idx = Some(0);
+        app.start_hint(None);
+
+        let labels: Vec<_> = (0..app.rows.len())
+            .map(|row| app.hint_label(row).map(|(label, _)| label.to_string()))
+            .collect();
+        // Its label goes to the next row: the folded group.
+        assert_eq!(labels, [None, None, None, Some("a".into())]);
     }
 
     #[test]

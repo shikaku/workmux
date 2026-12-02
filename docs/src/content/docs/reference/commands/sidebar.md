@@ -107,11 +107,12 @@ sidebar:
   collapse_stale: true # while grouped, fold stale agents behind a toggle
   # sink_stale_groups: false # fork: all-stale groups keep their place, no STALE rule
   # session_order_file: ~/.local/state/tmux/session-order # fork: pinned sessions, grouped by session
-  # hint_keys: asdfghjkl # fork: keys of the jump labels, in the order rows get them
+  # hint_keys: 1234qwerasdfzxcv # fork: keys of the jump labels, in the order rows get them
+  # hint_prefix_keys: f # fork: keys that only start two-key labels
 ```
 
 Fork: `workmux sidebar hint` focuses the current window's sidebar and labels
-every agent and folded group in it; a label goes to its agent or unfolds its
+every agent and folded group in it but the window's own agent; a label goes to its agent or unfolds its
 group, `Esc` gives the focus back. See
 [Jump labels](/guide/sidebar/#jump-labels-fork).
 

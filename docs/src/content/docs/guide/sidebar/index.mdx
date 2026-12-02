@@ -129,8 +129,10 @@ sidebar:
   # session_order_file: ~/.local/state/tmux/session-order
 
   # Fork: keys of the jump labels, in the order rows get them
-  # (default: "asdfghjkl")
-  hint_keys: asdfghjkl
+  # (default: "1234qwerasdfzxcv", the left hand top to bottom)
+  hint_keys: 1234qwerasdfzxcv
+  # Fork: keys that only start two-key labels (default: "f")
+  hint_prefix_keys: f
 ```
 
 For a horizontal top bar:
@@ -487,7 +489,7 @@ bind g run-shell "workmux sidebar hint"
 ### Jump labels (fork)
 
 `workmux sidebar hint` puts a label on every row of the current window's
-sidebar the selection can rest on, and moves the focus to the sidebar so it gets
+sidebar the selection can rest on, but the window's own agent, and moves the focus to the sidebar so it gets
 the keys. Type a label to go to its agent, the same as a click on its tile, in
 another session too. A label on a folded group unfolds it and labels the agents
 it shows, so sleeping agents can be reached as well. `Esc`, or any key that
@@ -496,10 +498,16 @@ command was run from. In the sidebar itself, `;` shows the labels and the focus
 stays there afterwards.
 
 Labels take the place of the status icon. They are single keys while
-`hint_keys` go round; for more rows, keys from the end of the set start two-key
-labels, as few as fit every row, so the rows on top keep a single key. Once the
-first key of a pair is typed, the labels it rules out go dim. With `k` keys, at
-most `k × k` rows get a label.
+`hint_keys` go round, top to bottom; the default set runs down the left hand's
+keyboard rows. For more rows, each of `hint_prefix_keys` starts two-key labels
+before every single key in the same order, so with the defaults the row after
+`v` gets `f1`, then `f2`. Prefix keys never label a row alone. Rows past the
+pairs get no label. Once the first key of a pair is typed, the labels it rules
+out go dim.
+
+With `hint_prefix_keys: ""`, keys from the end of `hint_keys` start two-key
+labels instead, as few as fit every row, so the rows on top keep a single key.
+With `k` keys, at most `k × k` rows get a label.
 
 A window without a sidebar shows a message instead. The command needs tmux, and
 the top bar has no labels.
