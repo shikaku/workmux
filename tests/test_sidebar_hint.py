@@ -119,6 +119,11 @@ def test_hint_jumps_to_a_labeled_agent_and_esc_goes_back(
             run("sidebar", "hint")
             assert poll_until(lambda: labeled("x", "beta"), timeout=5), screen()
             assert not zoomed()
+            # Run again from the same pane: it still remembers the zoom.
+            run("sidebar", "hint")
+            assert poll_until(lambda: "esc" in screen().splitlines()[-1], timeout=5), (
+                screen()
+            )
             env.tmux(["send-keys", "-t", sidebar, "Escape"])
             assert poll_until(zoomed, timeout=5)
             assert active_pane(runner) == runner

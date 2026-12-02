@@ -1322,6 +1322,14 @@ fn overlay_label(spans: Vec<Span<'static>>, label: Vec<Span<'static>>) -> Vec<Sp
             span
         })
         .collect();
+    out.extend(skip_columns(spans, cover));
+    out
+}
+
+/// Fork: `spans` without their first `cover` columns, for a label drawn over
+/// them. A wide character cut in half leaves a blank.
+fn skip_columns(spans: Vec<Span<'static>>, cover: usize) -> Vec<Span<'static>> {
+    let mut out = Vec::new();
     let mut covered = 0;
     for span in spans {
         if covered >= cover {
@@ -1336,7 +1344,6 @@ fn overlay_label(spans: Vec<Span<'static>>, label: Vec<Span<'static>>) -> Vec<Sp
                 covered += UnicodeWidthChar::width(ch).unwrap_or(0);
             }
         }
-        // A wide character cut in half leaves a column to fill.
         if covered > cover {
             rest.insert_str(0, &" ".repeat(covered - cover));
             covered = cover;
@@ -1881,7 +1888,8 @@ fn render_tile_list(f: &mut Frame, app: &mut SidebarApp, area: Rect) {
                 visible_lines += 1;
 
                 // Fork: a jump label takes the icon's place; a three-key one
-                // takes the blank after the stripe too, so the body stays put.
+                // takes the blank after the stripe too, and a longer one covers
+                // the gap and the body's start, so the body stays put.
                 let label = if line_idx == 0 {
                     hint_label_spans(app, row_idx, 2)
                 } else {
@@ -1906,11 +1914,10 @@ fn render_tile_list(f: &mut Frame, app: &mut SidebarApp, area: Rect) {
                     line_spans.push(Span::raw("  "));
                 }
 
-                // Chrome: gap
-                line_spans.push(Span::raw(" "));
-
-                // Body: template rendering
-                line_spans.extend(body_spans);
+                // Chrome: gap, then the body: template rendering.
+                let mut tail = vec![Span::raw(" ")];
+                tail.extend(body_spans);
+                line_spans.extend(skip_columns(tail, label_width.saturating_sub(3)));
 
                 // Right margin: 1 blank column so content doesn't touch the edge.
                 line_spans.push(Span::raw(" "));
@@ -3126,6 +3133,44 @@ mod tests {
             lines.iter().any(|l| l.starts_with("▌ffa ios-refactor-ui")),
             "{lines:#?}"
         );
+    }
+
+    /// Fork: a label of four keys and more covers the start of a tile's body
+    /// rather than pushing it.
+    #[test]
+    fn a_long_label_covers_the_tile_body_in_place() {
+        let mut app = tile_fixture();
+        app.layout_mode = SidebarLayoutMode::Tiles;
+        // Two more agents: a b, fa fb, ffa ffb, then fffa fffb.
+        for n in 0..2 {
+            let mut extra = app.agents[0].clone();
+            extra.pane_id = format!("%extra{n}");
+            app.agents.push(extra);
+        }
+        app.hint_keys = super::super::hint::HintKeys::parse(Some("ab"), Some("f"));
+        app.host_agent_idx = None;
+        app.rebuild_rows();
+        let cells = |app: &mut SidebarApp| {
+            let mut terminal = Terminal::new(TestBackend::new(30, 40)).unwrap();
+            terminal.draw(|f| render_sidebar(f, app)).unwrap();
+            let buffer = terminal.backend().buffer().clone();
+            (0..40)
+                .map(|y| {
+                    (0..30)
+                        .map(|x| buffer[(x, y)].symbol().to_string())
+                        .collect::<Vec<_>>()
+                })
+                .collect::<Vec<_>>()
+        };
+        let before = cells(&mut app);
+        app.start_hint(None);
+        let after = cells(&mut app);
+
+        let row = after
+            .iter()
+            .position(|line| line[1..5].concat() == "fffa")
+            .unwrap_or_else(|| panic!("{after:#?}"));
+        assert_eq!(after[row][5..], before[row][5..]);
     }
 
     /// Fork: in a compact row a three-key label covers a column more, and

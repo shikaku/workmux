@@ -1537,12 +1537,27 @@ impl SidebarApp {
     /// start over, keeping their way back unless a new one came.
     pub fn start_hint_from_key(&mut self) {
         let previous = self.hint.take().and_then(|hint| hint.return_pane);
-        let return_pane = self
+        let fresh = self
             .host_identity
             .as_ref()
-            .and_then(|identity| self.host.take_hint_return(identity))
-            .or(previous);
+            .and_then(|identity| self.host.take_hint_return(identity));
+        // Without a new way back the key was typed here: the sidebar has the
+        // focus already. With one, the command just moved it here.
+        let focused = fresh.is_none();
+        let return_pane = match (fresh, previous) {
+            // Run again from the same pane: the first run unzoomed the window.
+            (Some(fresh), Some(previous)) if fresh.pane_id == previous.pane_id => {
+                Some(HintReturn {
+                    zoomed: fresh.zoomed || previous.zoomed,
+                    ..fresh
+                })
+            }
+            (fresh, previous) => fresh.or(previous),
+        };
         self.start_hint(return_pane);
+        if let Some(hint) = self.hint.as_mut() {
+            hint.focused = focused;
+        }
     }
 
     /// A key typed in hint mode; `None` for one that is not a character.
@@ -1550,6 +1565,8 @@ impl SidebarApp {
         let Some(hint) = self.hint.as_mut() else {
             return;
         };
+        // Keys come here only while the sidebar has the focus.
+        hint.focused = true;
         let outcome = key.map_or(HintKey::Miss, |key| hint.press(key));
         match outcome {
             HintKey::Pending => {}
@@ -3044,10 +3061,31 @@ mod grouping_tests {
             pane_id: "%9".into(),
             zoomed: false,
         };
-        // No tmux here: no host identity to read a new way back from.
+        // No tmux here: no host identity to read a new way back from, so
+        // the key was typed in the sidebar, which has the focus.
         app.start_hint(Some(back.clone()));
         app.start_hint_from_key();
-        assert_eq!(app.hint.as_ref().unwrap().return_pane, Some(back));
+        let hint = app.hint.as_ref().unwrap();
+        assert_eq!(hint.return_pane, Some(back));
+        assert!(hint.focused);
+    }
+
+    #[test]
+    fn hint_labels_typed_in_the_sidebar_go_when_the_focus_leaves() {
+        let mut app = hint_app();
+        app.host_identity = Some(HostIdentity {
+            session_name: "alpha".into(),
+            session_id: "$1".into(),
+            window_id: "@9".into(),
+            pane_id: "%9".into(),
+        });
+        // `;` typed here, then a click elsewhere before any snapshot.
+        app.start_hint_from_key();
+        app.apply_snapshot(folding_snapshot(
+            Some(SidebarGroupBy::Project),
+            vec![active(agent("%1", "api", "alpha"))],
+        ));
+        assert!(app.hint.is_none());
     }
 
     #[test]
