@@ -12,6 +12,7 @@ use crate::multiplexer::rex::RexBackend;
 use crate::multiplexer::{LivePaneInfo, Multiplexer, TmuxBackend, create_backend, detect_backend};
 
 use super::app::HostIdentity;
+use super::hint::HintReturn;
 use super::store::SidebarStore;
 use super::tmux::panes;
 use super::{placed, rex_panes, zellij_panes};
@@ -239,22 +240,37 @@ impl SidebarHost {
         false
     }
 
-    /// Fork: focus `pane_id` in the sidebar's own window again. tmux selects
-    /// it in place: no client needs to switch, and none other is moved.
-    pub(super) fn refocus_in_window(&self, mux: &dyn Multiplexer, pane_id: &str) -> Result<()> {
+    /// Fork: focus the pane `workmux sidebar hint` came from in the
+    /// sidebar's own window again, zoomed again if it was. tmux selects it in
+    /// place: no client needs to switch, and none other is moved.
+    pub(super) fn refocus_in_window(&self, mux: &dyn Multiplexer, back: &HintReturn) -> Result<()> {
         match self {
-            Self::Tmux(tmux) => tmux
-                .cmd()
-                .args(&["select-pane", "-t", pane_id])
-                .run()
-                .map(|_| ()),
-            Self::Zellij { .. } | Self::Rex(_) => mux.switch_to_pane(pane_id, None),
+            Self::Tmux(tmux) => {
+                tmux.cmd()
+                    .args(&["select-pane", "-t", &back.pane_id])
+                    .run()?;
+                if back.zoomed {
+                    // `resize-pane -Z` toggles: only a window still unzoomed.
+                    let zoomed = tmux
+                        .cmd()
+                        .args(&["display-message", "-p", "-t", &back.pane_id])
+                        .args(&["#{window_zoomed_flag}"])
+                        .run_and_capture_stdout()?;
+                    if zoomed.trim() == "0" {
+                        tmux.cmd()
+                            .args(&["resize-pane", "-Z", "-t", &back.pane_id])
+                            .run()?;
+                    }
+                }
+                Ok(())
+            }
+            Self::Zellij { .. } | Self::Rex(_) => mux.switch_to_pane(&back.pane_id, None),
         }
     }
 
     /// Fork: the pane `workmux sidebar hint` left this sidebar to give the
     /// focus back to.
-    pub(super) fn take_hint_return(&self, identity: &HostIdentity) -> Option<String> {
+    pub(super) fn take_hint_return(&self, identity: &HostIdentity) -> Option<HintReturn> {
         match self {
             Self::Tmux(tmux) => panes::take_hint_return(tmux, &identity.pane_id),
             Self::Zellij { .. } | Self::Rex(_) => None,

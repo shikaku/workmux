@@ -129,10 +129,11 @@ sidebar:
   # session_order_file: ~/.local/state/tmux/session-order
 
   # Fork: keys of the jump labels, in the order rows get them
-  # (default: "1234qwerasdfzxcv", the left hand top to bottom)
-  hint_keys: 1234qwerasdfzxcv
-  # Fork: keys that only start two-key labels (default: "f")
-  hint_prefix_keys: f
+  # (default: "1234qwerasdfzxcv", the left hand top to bottom). Quote a set
+  # of digits alone, or YAML reads it as a number.
+  hint_keys: "1234qwerasdfzxcv"
+  # Fork: keys that only start longer labels (default: "f")
+  hint_prefix_keys: "f"
 ```
 
 For a horizontal top bar:
@@ -489,20 +490,23 @@ bind g run-shell "workmux sidebar hint"
 ### Jump labels (fork)
 
 `workmux sidebar hint` puts a label on every row of the current window's
-sidebar the selection can rest on, but the window's own agent, and moves the focus to the sidebar so it gets
-the keys. Type a label to go to its agent, the same as a click on its tile, in
+sidebar the selection can rest on, but the window's own agent, and moves the
+focus to the sidebar so it gets the keys. Type a label to go to its agent, the same as a click on its tile, in
 another session too. A label on a folded group unfolds it and labels the agents
-it shows, so sleeping agents can be reached as well. `Esc`, or any key that
-starts no label, leaves the labels and gives the focus back to the pane the
-command was run from. In the sidebar itself, `;` shows the labels and the focus
+it shows, so sleeping agents can be reached as well; unfolded groups get none.
+`Esc`, or any key that starts no label, leaves the labels and gives the focus
+back to the pane the command was run from, zoomed again if it was. Running the
+command again while the labels are up starts them over. In the sidebar itself, `;` shows the labels and the focus
 stays there afterwards.
 
 Labels take the place of the status icon. They are single keys while
 `hint_keys` go round, top to bottom; the default set runs down the left hand's
-keyboard rows. For more rows, each of `hint_prefix_keys` starts two-key labels
-before every single key in the same order, so with the defaults the row after
-`v` gets `f1`, then `f2`. Prefix keys never label a row alone. Rows past the
-pairs get no label. Once the first key of a pair is typed, the labels it rules
+keyboard rows. For more rows, `hint_prefix_keys` start longer labels a level at
+a time: each prefix before every single key in the same order, so with the
+defaults the row after `v` gets `f1`, then `f2`; past `fv` come `ff1`, `ff2`,
+and so on, as deep as the rows need. The bare prefixes of the next level (`f`,
+then `ff`) label the last rows when nothing deeper is needed, so every row gets
+a label. Once the first keys of a longer label are typed, the labels they rule
 out go dim.
 
 With `hint_prefix_keys: ""`, keys from the end of `hint_keys` start two-key

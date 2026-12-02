@@ -377,6 +377,10 @@ fn handle_key_press(
             crossterm::event::KeyModifiers::CONTROL | crossterm::event::KeyModifiers::ALT,
         );
         match code {
+            // `workmux sidebar hint` again: the labels start over.
+            KeyCode::Char(';') if plain && !app.hint.as_ref().is_some_and(|h| h.takes(';')) => {
+                app.start_hint_from_key()
+            }
             KeyCode::Char(key) if plain => app.hint_key(Some(key)),
             _ => app.hint_key(None),
         }

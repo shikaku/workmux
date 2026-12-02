@@ -3,10 +3,13 @@
 //! agent, or unfolds that group and labels what it shows.
 //!
 //! Labels are single keys while the keys go round. For more rows, prefix
-//! keys (`hint_prefix_keys`) start two-key labels: each prefix before every
-//! single key, in order, so the second round repeats the first. Prefix keys
-//! never label a row alone. With no prefix keys, keys from the end of the set
-//! become prefixes instead, as few as fit all rows.
+//! keys (`hint_prefix_keys`) start longer labels, a level at a time: each
+//! prefix before every single key, in order, so a round repeats the first
+//! (`f2 f3 ...`), then two prefixes before them (`ff2 ff3 ...`), as deep as
+//! the rows need. The bare prefixes of the next level (`f`, then `ff`) label
+//! the last rows when nothing deeper is needed. With no prefix keys, keys from
+//! the end of the set become prefixes instead, as few as fit all rows, and at
+//! most `k * k` rows get a label with `k` keys.
 
 /// What a label leads to. Agents are kept by pane and toggles by group, so a
 /// label stays on its row while snapshots rebuild the list.
@@ -21,17 +24,17 @@ pub(crate) enum HintTarget {
 pub(crate) enum LabelState {
     /// Nothing typed yet: the whole label stands out.
     Open,
-    /// The first key of this label was typed: it stays, dim, before the key
-    /// that is still to come.
-    Started,
-    /// The typed key rules this label out.
+    /// The label starts with the keys typed: they stay, dim, before the
+    /// keys still to come. Holds the typed part's length in bytes.
+    Started(usize),
+    /// The typed keys rule this label out.
     Out,
 }
 
 /// What a key did in hint mode.
 #[derive(Debug, PartialEq, Eq)]
 pub(crate) enum HintKey {
-    /// The first key of two-key labels: wait for the second.
+    /// The start of longer labels: wait for the next key.
     Pending,
     Chosen(HintTarget),
     /// No label starts with it: leave hint mode.
@@ -95,17 +98,36 @@ impl HintKeys {
         Self { singles, prefixes }
     }
 
-    /// Labels for `count` rows in order; the list is shorter when the keys
-    /// cannot label them all.
+    /// Labels for `count` rows in order. With prefix keys every row gets one;
+    /// without, the list is shorter when the keys cannot label them all.
     pub(crate) fn assign(&self, count: usize) -> Vec<String> {
         if self.prefixes.is_empty() {
             return assign(&self.singles, count);
         }
-        let mut labels: Vec<String> = self.singles.iter().map(char::to_string).collect();
-        for first in &self.prefixes {
-            for second in &self.singles {
-                labels.push(format!("{first}{second}"));
+        let mut labels: Vec<String> = Vec::new();
+        // The prefix strings of this level: none at first, then `f`, `ff`...
+        let mut level = vec![String::new()];
+        loop {
+            for prefix in &level {
+                for key in &self.singles {
+                    labels.push(format!("{prefix}{key}"));
+                }
             }
+            let next: Vec<String> = level
+                .iter()
+                .flat_map(|prefix| {
+                    self.prefixes
+                        .iter()
+                        .map(move |key| format!("{prefix}{key}"))
+                })
+                .collect();
+            // A label ending in a single key never starts one made of
+            // prefixes alone, so those of the next level can end the list.
+            if labels.len() + next.len() >= count {
+                labels.extend(next);
+                break;
+            }
+            level = next;
         }
         labels.truncate(count);
         labels
@@ -142,26 +164,40 @@ fn assign(keys: &[char], count: usize) -> Vec<String> {
     labels
 }
 
+/// Where `workmux sidebar hint` was run from, to give the focus back to.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) struct HintReturn {
+    pub pane_id: String,
+    /// The window was zoomed on that pane: focusing the sidebar undid it.
+    pub zoomed: bool,
+}
+
 #[derive(Debug, Clone)]
 pub(crate) struct HintMode {
     labels: Vec<(HintTarget, String)>,
-    typed: Option<char>,
+    /// Keys typed so far, the start of some labels.
+    typed: String,
     /// Pane to focus again when the mode is left without a jump, for a mode
     /// that `workmux sidebar hint` started from another pane.
-    pub return_pane: Option<String>,
+    pub return_pane: Option<HintReturn>,
+    /// A snapshot has shown the sidebar focused since the labels came up.
+    /// Only then does a snapshot without the focus end them: one taken just
+    /// before `workmux sidebar hint` moved the focus may still be on its way.
+    pub focused: bool,
 }
 
 impl HintMode {
     pub(crate) fn new(
         keys: &HintKeys,
         targets: Vec<HintTarget>,
-        return_pane: Option<String>,
+        return_pane: Option<HintReturn>,
     ) -> Self {
         let labels = keys.assign(targets.len());
         Self {
             labels: targets.into_iter().zip(labels).collect(),
-            typed: None,
+            typed: String::new(),
             return_pane,
+            focused: false,
         }
     }
 
@@ -172,33 +208,44 @@ impl HintMode {
     /// Label a new set of targets, keeping the way back.
     pub(crate) fn relabel(&mut self, keys: &HintKeys, targets: Vec<HintTarget>) {
         let return_pane = self.return_pane.take();
+        let focused = self.focused;
         *self = Self::new(keys, targets, return_pane);
+        self.focused = focused;
+    }
+
+    /// Whether `key` would go on with some label, rather than miss.
+    pub(crate) fn takes(&self, key: char) -> bool {
+        let mut typed = self.typed.clone();
+        typed.push(key);
+        self.labels
+            .iter()
+            .any(|(_, label)| label.starts_with(&typed))
     }
 
     pub(crate) fn label_of(&self, target: &HintTarget) -> Option<(&str, LabelState)> {
         let (_, label) = self.labels.iter().find(|(t, _)| t == target)?;
-        let state = match self.typed {
-            None => LabelState::Open,
-            Some(typed) if label.starts_with(typed) && label.chars().count() > 1 => {
-                LabelState::Started
-            }
-            Some(_) => LabelState::Out,
+        let state = if self.typed.is_empty() {
+            LabelState::Open
+        } else if label.starts_with(&self.typed) && label.len() > self.typed.len() {
+            LabelState::Started(self.typed.len())
+        } else {
+            LabelState::Out
         };
         Some((label, state))
     }
 
     pub(crate) fn press(&mut self, key: char) -> HintKey {
-        let typed: String = self.typed.into_iter().chain([key]).collect();
+        let mut typed = self.typed.clone();
+        typed.push(key);
         if let Some((target, _)) = self.labels.iter().find(|(_, label)| *label == typed) {
             return HintKey::Chosen(target.clone());
         }
-        if self.typed.is_none()
-            && self
-                .labels
-                .iter()
-                .any(|(_, label)| label.starts_with(&typed))
+        if self
+            .labels
+            .iter()
+            .any(|(_, label)| label.starts_with(&typed))
         {
-            self.typed = Some(key);
+            self.typed = typed;
             return HintKey::Pending;
         }
         HintKey::Miss
@@ -242,9 +289,21 @@ mod tests {
                 "1", "2", "3", "q", "w", "e", "a", "s", "z", "x", "c", "d1", "d2", "d3"
             ])
         );
-        // 11 singles and 11 pairs; rows past them get none.
-        assert_eq!(keys.assign(30).len(), 22);
-        assert_eq!(keys.assign(30).last().map(String::as_str), Some("dc"));
+        assert_eq!(keys.assign(22).last().map(String::as_str), Some("dc"));
+    }
+
+    #[test]
+    fn prefix_keys_go_a_level_deeper_when_the_pairs_run_out() {
+        let keys = HintKeys::parse(Some("234wersdf"), Some("f"));
+        // The bare prefix ends a list that needs nothing deeper.
+        assert_eq!(keys.assign(9).last().map(String::as_str), Some("f"));
+        assert_eq!(keys.assign(16).last().map(String::as_str), Some("fd"));
+        assert_eq!(keys.assign(17).last().map(String::as_str), Some("ff"));
+        let labels = keys.assign(19);
+        assert_eq!(labels[..8], ["2", "3", "4", "w", "e", "r", "s", "d"]);
+        assert_eq!(labels[15..], ["fd", "ff2", "ff3", "ff4"]);
+        assert_eq!(keys.assign(25).last().map(String::as_str), Some("fff"));
+        assert_eq!(keys.assign(100).len(), 100);
     }
 
     #[test]
@@ -301,9 +360,26 @@ mod tests {
         assert_eq!(mode.label_of(&agent("%1")), Some(("a", LabelState::Out)));
         assert_eq!(
             mode.label_of(&agent("%3")),
-            Some(("bb", LabelState::Started))
+            Some(("bb", LabelState::Started(1)))
         );
         assert_eq!(mode.press('b'), HintKey::Chosen(agent("%3")));
+    }
+
+    #[test]
+    fn a_three_key_label_waits_for_two_keys() {
+        let targets: Vec<_> = (0..6).map(|i| agent(&format!("%{i}"))).collect();
+        // a b, fa fb, then ffa ffb: the bare ff would end a shorter list.
+        let mut mode = HintMode::new(&HintKeys::parse(Some("abf"), Some("f")), targets, None);
+        assert_eq!(mode.label_of(&agent("%4")), Some(("ffa", LabelState::Open)));
+
+        assert_eq!(mode.press('f'), HintKey::Pending);
+        assert_eq!(mode.press('f'), HintKey::Pending);
+        assert_eq!(mode.label_of(&agent("%2")), Some(("fa", LabelState::Out)));
+        assert_eq!(
+            mode.label_of(&agent("%4")),
+            Some(("ffa", LabelState::Started(2)))
+        );
+        assert_eq!(mode.press('a'), HintKey::Chosen(agent("%4")));
     }
 
     #[test]
@@ -317,12 +393,18 @@ mod tests {
 
     #[test]
     fn relabeling_keeps_the_way_back() {
-        let mut mode = HintMode::new(&no_prefix("ab"), vec![agent("%1")], Some("%9".into()));
+        let back = HintReturn {
+            pane_id: "%9".into(),
+            zoomed: true,
+        };
+        let mut mode = HintMode::new(&no_prefix("ab"), vec![agent("%1")], Some(back.clone()));
+        mode.focused = true;
         mode.relabel(
             &no_prefix("ab"),
             vec![HintTarget::Toggle("SEO".into()), agent("%1")],
         );
-        assert_eq!(mode.return_pane.as_deref(), Some("%9"));
+        assert_eq!(mode.return_pane, Some(back));
+        assert!(mode.focused);
         assert_eq!(mode.label_of(&agent("%1")), Some(("b", LabelState::Open)));
     }
 }

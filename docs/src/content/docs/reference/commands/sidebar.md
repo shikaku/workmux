@@ -107,8 +107,8 @@ sidebar:
   collapse_stale: true # while grouped, fold stale agents behind a toggle
   # sink_stale_groups: false # fork: all-stale groups keep their place, no STALE rule
   # session_order_file: ~/.local/state/tmux/session-order # fork: pinned sessions, grouped by session
-  # hint_keys: 1234qwerasdfzxcv # fork: keys of the jump labels, in the order rows get them
-  # hint_prefix_keys: f # fork: keys that only start two-key labels
+  # hint_keys: "1234qwerasdfzxcv" # fork: keys of the jump labels, in the order rows get them
+  # hint_prefix_keys: "f" # fork: keys that only start longer labels (f1, ff1...)
 ```
 
 Fork: `workmux sidebar hint` focuses the current window's sidebar and labels
