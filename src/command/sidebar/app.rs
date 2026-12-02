@@ -1522,14 +1522,14 @@ impl SidebarApp {
             && let Some(origin) = self.host_agent_idx.and_then(|idx| self.row_of_agent(idx))
         {
             // Steps count labeled rows, not rows: headers in between do not
-            // put a neighbor further away. The same step goes below first.
+            // put a neighbor further away. The same step goes above first.
             let above = rows.iter().filter(|(row, _)| *row < origin).count();
             let mut ranked: Vec<_> = rows.into_iter().enumerate().collect();
             ranked.sort_by_key(|(rank, _)| {
                 if *rank < above {
-                    (above - rank, true)
+                    (above - rank, false)
                 } else {
-                    (rank - above + 1, false)
+                    (rank - above + 1, true)
                 }
             });
             rows = ranked.into_iter().map(|(_, row)| row).collect();
@@ -3058,7 +3058,7 @@ mod grouping_tests {
     }
 
     #[test]
-    fn nearest_hint_labels_go_out_from_the_own_agent_below_first() {
+    fn nearest_hint_labels_go_out_from_the_own_agent_above_first() {
         let mut app = app();
         app.hint_keys = super::super::hint::HintKeys::parse(Some("123qwe"), Some(""));
         app.hint_order = SidebarHintOrder::Nearest;
@@ -3086,10 +3086,10 @@ mod grouping_tests {
                 .map(|(label, _)| label.to_string())
         };
         assert_eq!(label("%3"), None);
-        assert_eq!(label("%4").as_deref(), Some("1"));
-        assert_eq!(label("%2").as_deref(), Some("2"));
-        assert_eq!(label("%5").as_deref(), Some("3"));
-        assert_eq!(label("%1").as_deref(), Some("q"));
+        assert_eq!(label("%2").as_deref(), Some("1"));
+        assert_eq!(label("%4").as_deref(), Some("2"));
+        assert_eq!(label("%1").as_deref(), Some("3"));
+        assert_eq!(label("%5").as_deref(), Some("q"));
         assert_eq!(label("%6").as_deref(), Some("w"));
     }
 
