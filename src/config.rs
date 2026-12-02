@@ -659,6 +659,11 @@ pub struct SidebarConfig {
     /// daemon rereads it on every refresh; `~` is expanded. Global
     /// configuration only. Default: unset (alphabetical).
     pub session_order_file: Option<String>,
+
+    /// Fork: keys of the jump labels `workmux sidebar hint` and `;` show, in
+    /// the order rows get them. Keys from the end of the set prefix two-key
+    /// labels when there are more rows than keys. Default: "asdfghjkl".
+    pub hint_keys: Option<String>,
 }
 
 impl SidebarConfig {
@@ -672,6 +677,11 @@ impl SidebarConfig {
 
     pub fn dim_stale(&self) -> bool {
         self.dim_stale.unwrap_or(true)
+    }
+
+    /// Keys of the jump labels, each once.
+    pub fn hint_keys(&self) -> Vec<char> {
+        crate::command::sidebar::hint::parse_keys(self.hint_keys.as_deref())
     }
 
     pub fn session_order_file(&self) -> Option<PathBuf> {
@@ -3456,6 +3466,11 @@ impl Config {
                 .or(self.sidebar.collapse_stale),
             sink_stale_groups: self.sidebar.sink_stale_groups,
             session_order_file: self.sidebar.session_order_file.clone(),
+            hint_keys: project
+                .sidebar
+                .hint_keys
+                .clone()
+                .or(self.sidebar.hint_keys.clone()),
         };
 
         // Sandbox config: per-field override with nested struct merging

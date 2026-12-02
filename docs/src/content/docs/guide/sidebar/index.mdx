@@ -127,6 +127,10 @@ sidebar:
   # Fork: sessions pinned to the top or bottom while grouped by session
   # (global config only; unset by default)
   # session_order_file: ~/.local/state/tmux/session-order
+
+  # Fork: keys of the jump labels, in the order rows get them
+  # (default: "asdfghjkl")
+  hint_keys: asdfghjkl
 ```
 
 For a horizontal top bar:
@@ -391,6 +395,7 @@ it the way you move to any multiplexer pane, or click it.
 | `j`/`k` | Navigate up/down          |
 | `Enter` | Run the configured action |
 | `o`     | Focus the agent pane      |
+| `;`     | Show jump labels          |
 | `g`/`G` | Jump to first/last        |
 | `v`     | Toggle layout mode        |
 | `f`     | Toggle session filter     |
@@ -460,6 +465,7 @@ in the same order shown in the sidebar:
 | `workmux sidebar next`     | Switch to the next agent (wraps)     |
 | `workmux sidebar prev`     | Switch to the previous agent (wraps) |
 | `workmux sidebar jump <N>` | Jump to the Nth agent (1-indexed)    |
+| `workmux sidebar hint`     | Show jump labels (fork)              |
 
 ### Example tmux keybindings
 
@@ -473,7 +479,30 @@ bind -n M-1 run-shell "workmux sidebar jump 1"
 bind -n M-2 run-shell "workmux sidebar jump 2"
 bind -n M-3 run-shell "workmux sidebar jump 3"
 # ...
+
+# Fork: jump labels on every agent
+bind g run-shell "workmux sidebar hint"
 ```
+
+### Jump labels (fork)
+
+`workmux sidebar hint` puts a label on every row of the current window's
+sidebar the selection can rest on, and moves the focus to the sidebar so it gets
+the keys. Type a label to go to its agent, the same as a click on its tile, in
+another session too. A label on a folded group unfolds it and labels the agents
+it shows, so sleeping agents can be reached as well. `Esc`, or any key that
+starts no label, leaves the labels and gives the focus back to the pane the
+command was run from. In the sidebar itself, `;` shows the labels and the focus
+stays there afterwards.
+
+Labels take the place of the status icon. They are single keys while
+`hint_keys` go round; for more rows, keys from the end of the set start two-key
+labels, as few as fit every row, so the rows on top keep a single key. Once the
+first key of a pair is typed, the labels it rules out go dim. With `k` keys, at
+most `k × k` rows get a label.
+
+A window without a sidebar shows a message instead. The command needs tmux, and
+the top bar has no labels.
 
 ## How it works
 

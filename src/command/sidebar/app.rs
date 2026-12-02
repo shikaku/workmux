@@ -24,6 +24,7 @@ use crate::multiplexer::{AgentPane, Multiplexer};
 
 use crate::ui::theme::ThemePalette;
 
+use super::hint::{HintKey, HintMode, HintTarget, LabelState};
 use super::host::{FocusOutcome, SidebarHost};
 use super::preferences::GroupingOverride;
 use super::snapshot::SidebarSnapshot;
@@ -331,6 +332,10 @@ pub struct SidebarApp {
     pub position: SidebarPosition,
     pub layout_mode: SidebarLayoutMode,
     pub enter_action: SidebarEnterAction,
+    /// Fork: jump labels on show, while hint mode is on.
+    pub hint: Option<HintMode>,
+    /// Fork: keys of the jump labels.
+    hint_keys: Vec<char>,
     /// Area where the list was last rendered (for mouse hit testing)
     pub list_area: Rect,
     /// Band of the group header pinned above the list in the last frame;
@@ -430,6 +435,8 @@ impl SidebarApp {
             position: SidebarPosition::Left,
             layout_mode: SidebarLayoutMode::Compact,
             enter_action: SidebarEnterAction::Focus,
+            hint: None,
+            hint_keys: super::hint::parse_keys(None),
             list_area: Rect::default(),
             pinned_header_area: Rect::default(),
             window_prefix: "wm-".to_string(),
@@ -529,6 +536,8 @@ impl SidebarApp {
             position,
             layout_mode: SidebarLayoutMode::default(),
             enter_action: config.sidebar.enter_action(),
+            hint: None,
+            hint_keys: config.sidebar.hint_keys(),
             list_area: Rect::default(),
             pinned_header_area: Rect::default(),
             window_prefix,
@@ -603,6 +612,11 @@ impl SidebarApp {
             .as_ref()
             .map(|identity| snapshot.active_pane_ids.contains(&identity.pane_id));
         let sidebar_became_active = host_sidebar_active == Some(true) && !self.host_sidebar_active;
+        // Fork: labels are for the keys typed here; once the focus leaves
+        // the sidebar they would wait for nothing.
+        if self.host_sidebar_active && host_sidebar_active == Some(false) {
+            self.hint = None;
+        }
         self.host_sidebar_active = host_sidebar_active.unwrap_or(false);
 
         // Manual selection belongs to direct sidebar interaction. When an agent
@@ -754,6 +768,7 @@ impl SidebarApp {
         self.current_width = cfg.sidebar.width.clone();
         self.dim_stale = cfg.sidebar.dim_stale();
         self.enter_action = cfg.sidebar.enter_action();
+        self.hint_keys = cfg.sidebar.hint_keys();
         self.configured_group_by = cfg.sidebar.group_by();
     }
 
@@ -1450,6 +1465,100 @@ impl SidebarApp {
         }
         let pane_id = agent.pane_id.clone();
         self.focus_pane(&pane_id);
+    }
+
+    // ── Fork: jump labels ──────────────────────────────────────────────
+
+    /// What a label on `row` would lead to: an agent, or the toggle of a
+    /// folded group. Headers, stacks and rules get none.
+    pub fn hint_target_of_row(&self, row: usize) -> Option<HintTarget> {
+        match self.rows.get(row)? {
+            SidebarRow::Agent(idx) => {
+                Some(HintTarget::Agent(self.agents.get(*idx)?.pane_id.clone()))
+            }
+            SidebarRow::StaleTail { group, .. } => Some(HintTarget::Toggle(group.clone())),
+            SidebarRow::StaleGroup { label, .. } => Some(HintTarget::Toggle(label.clone())),
+            _ => None,
+        }
+    }
+
+    /// Every row the selection can rest on, in row order.
+    fn hint_targets(&self) -> Vec<HintTarget> {
+        self.selectable_rows()
+            .into_iter()
+            .filter_map(|row| self.hint_target_of_row(row))
+            .collect()
+    }
+
+    /// The label drawn on `row` while hint mode is on.
+    pub fn hint_label(&self, row: usize) -> Option<(&str, LabelState)> {
+        let target = self.hint_target_of_row(row)?;
+        self.hint.as_ref()?.label_of(&target)
+    }
+
+    /// Label the rows. `return_pane` gets the focus back when the mode is
+    /// left without a jump. The bar along the top has no room for labels.
+    pub fn start_hint(&mut self, return_pane: Option<String>) {
+        self.show_help = false;
+        self.pending_exit = false;
+        let targets = self.hint_targets();
+        let mode = HintMode::new(&self.hint_keys, targets, return_pane);
+        if self.position == SidebarPosition::Top || !mode.has_labels() {
+            self.hint = Some(mode);
+            self.cancel_hint();
+            return;
+        }
+        self.hint = Some(mode);
+    }
+
+    /// `;` in the sidebar, typed or sent by `workmux sidebar hint`, which
+    /// leaves the pane to go back to on the sidebar's pane.
+    pub fn start_hint_from_key(&mut self) {
+        let return_pane = self
+            .host_identity
+            .as_ref()
+            .and_then(|identity| self.host.take_hint_return(identity));
+        self.start_hint(return_pane);
+    }
+
+    /// A key typed in hint mode; `None` for one that is not a character.
+    pub fn hint_key(&mut self, key: Option<char>) {
+        let Some(hint) = self.hint.as_mut() else {
+            return;
+        };
+        let outcome = key.map_or(HintKey::Miss, |key| hint.press(key));
+        match outcome {
+            HintKey::Pending => {}
+            HintKey::Miss => self.cancel_hint(),
+            HintKey::Chosen(HintTarget::Agent(pane_id)) => {
+                self.hint = None;
+                if let Some(idx) = self.agents.iter().position(|a| a.pane_id == pane_id) {
+                    self.selection_mode = SelectionMode::Manual;
+                    self.select_agent(Some(idx));
+                    self.focus_selected();
+                }
+            }
+            HintKey::Chosen(HintTarget::Toggle(group)) => {
+                self.toggle_group(&group);
+                let targets = self.hint_targets();
+                if let Some(hint) = self.hint.as_mut() {
+                    hint.relabel(&self.hint_keys, targets);
+                }
+            }
+        }
+    }
+
+    /// Leave hint mode without a jump, focusing again the pane it was
+    /// started from.
+    pub fn cancel_hint(&mut self) {
+        let Some(hint) = self.hint.take() else {
+            return;
+        };
+        if let Some(pane_id) = hint.return_pane
+            && let Err(error) = self.host.refocus_in_window(self.mux.as_ref(), &pane_id)
+        {
+            warn!(%error, %pane_id, "failed to give the focus back after jump labels");
+        }
     }
 
     /// Open a window relaying a remote agent that no local pane relays.
@@ -2769,6 +2878,97 @@ mod grouping_tests {
             agent("%2", "mobile", "alpha"),
             active(agent("%3", "mobile", "beta")),
         ]
+    }
+
+    /// Fork: a live group, then a group folded whole.
+    fn hint_app() -> SidebarApp {
+        let mut app = app();
+        app.hint_keys = vec!['a', 's', 'd'];
+        app.apply_snapshot(folding_snapshot(
+            Some(SidebarGroupBy::Project),
+            vec![
+                active(agent("%1", "api", "alpha")),
+                agent("%2", "mobile", "alpha"),
+                agent("%3", "mobile", "beta"),
+            ],
+        ));
+        app
+    }
+
+    #[test]
+    fn hint_labels_agents_and_folded_groups_in_row_order() {
+        let mut app = hint_app();
+        app.start_hint(None);
+
+        let labels: Vec<_> = (0..app.rows.len())
+            .map(|row| app.hint_label(row).map(|(label, _)| label.to_string()))
+            .collect();
+        // Header, agent, STALE rule, folded group
+        assert_eq!(labels, [None, Some("a".into()), None, Some("s".into())]);
+    }
+
+    #[test]
+    fn hint_on_a_folded_group_unfolds_it_and_labels_what_it_shows() {
+        let mut app = hint_app();
+        app.start_hint(None);
+
+        app.hint_key(Some('s'));
+
+        assert!(app.expanded_groups.contains("mobile"));
+        assert!(app.hint.is_some());
+        let labeled: Vec<_> = app
+            .hint_targets()
+            .iter()
+            .map(|target| {
+                app.hint
+                    .as_ref()
+                    .unwrap()
+                    .label_of(target)
+                    .unwrap()
+                    .0
+                    .to_string()
+            })
+            .collect();
+        // The agent, the group's toggle and its two agents: one prefix key.
+        assert_eq!(labeled, ["a", "s", "da", "ds"]);
+    }
+
+    #[test]
+    fn hint_mode_ends_on_a_key_that_is_no_label() {
+        let mut app = hint_app();
+        app.start_hint(None);
+        app.hint_key(Some('x'));
+        assert!(app.hint.is_none());
+
+        app.start_hint(None);
+        app.hint_key(None);
+        assert!(app.hint.is_none());
+    }
+
+    #[test]
+    fn hint_labels_go_when_the_focus_leaves_the_sidebar() {
+        let mut app = hint_app();
+        app.host_identity = Some(HostIdentity {
+            session_name: "alpha".into(),
+            session_id: "$1".into(),
+            window_id: "@9".into(),
+            pane_id: "%9".into(),
+        });
+        let agents = || vec![active(agent("%1", "api", "alpha"))];
+        let unfocused = || folding_snapshot(Some(SidebarGroupBy::Project), agents());
+        let mut focused = unfocused();
+        focused.active_pane_ids.insert("%9".into());
+
+        // `workmux sidebar hint` moves the focus here just before the key:
+        // a snapshot from before that keeps the labels.
+        app.start_hint(None);
+        app.apply_snapshot(unfocused());
+        assert!(app.hint.is_some());
+        app.apply_snapshot(focused);
+        assert!(app.hint.is_some());
+
+        app.apply_snapshot(unfocused());
+        assert!(app.hint.is_none());
     }
 
     #[test]

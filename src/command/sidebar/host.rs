@@ -239,6 +239,28 @@ impl SidebarHost {
         false
     }
 
+    /// Fork: focus `pane_id` in the sidebar's own window again. tmux selects
+    /// it in place: no client needs to switch, and none other is moved.
+    pub(super) fn refocus_in_window(&self, mux: &dyn Multiplexer, pane_id: &str) -> Result<()> {
+        match self {
+            Self::Tmux(tmux) => tmux
+                .cmd()
+                .args(&["select-pane", "-t", pane_id])
+                .run()
+                .map(|_| ()),
+            Self::Zellij { .. } | Self::Rex(_) => mux.switch_to_pane(pane_id, None),
+        }
+    }
+
+    /// Fork: the pane `workmux sidebar hint` left this sidebar to give the
+    /// focus back to.
+    pub(super) fn take_hint_return(&self, identity: &HostIdentity) -> Option<String> {
+        match self {
+            Self::Tmux(tmux) => panes::take_hint_return(tmux, &identity.pane_id),
+            Self::Zellij { .. } | Self::Rex(_) => None,
+        }
+    }
+
     /// The agent pane another sidebar handed to this one, if any.
     pub(super) fn take_handed_off_selection(&self, identity: &HostIdentity) -> Option<String> {
         match self {

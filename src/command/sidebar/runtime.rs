@@ -340,6 +340,8 @@ fn process_event(
         AppEvent::Input(Event::Mouse(mouse)) => {
             match mouse.kind {
                 MouseEventKind::Down(MouseButton::Left) => {
+                    // Fork: a click answers for itself; labels would linger.
+                    app.hint = None;
                     if let Some(group) = app.hit_test_toggle(mouse.column, mouse.row) {
                         app.toggle_group(&group);
                     } else if let Some(idx) = app.hit_test(mouse.column, mouse.row) {
@@ -369,6 +371,24 @@ fn handle_key_press(
     code: KeyCode,
     modifiers: crossterm::event::KeyModifiers,
 ) {
+    // Fork: in hint mode every key is a label key, or leaves the mode.
+    if app.hint.is_some() {
+        let plain = !modifiers.intersects(
+            crossterm::event::KeyModifiers::CONTROL | crossterm::event::KeyModifiers::ALT,
+        );
+        match code {
+            KeyCode::Char(key) if plain => app.hint_key(Some(key)),
+            _ => app.hint_key(None),
+        }
+        return;
+    }
+    // Before the overlays: `workmux sidebar hint` sends it whatever is open,
+    // and has already moved the focus here.
+    if code == KeyCode::Char(';') {
+        app.start_hint_from_key();
+        return;
+    }
+
     if app.pending_exit {
         if code == KeyCode::Char('y') {
             app.quit_reason = Some("confirmed user exit".to_string());

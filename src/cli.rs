@@ -1028,10 +1028,13 @@ pub enum SidebarAction {
     Prev,
     /// Jump to the Nth agent in sidebar order (1-indexed)
     Jump {
-        /// Agent number (1-9)
+        /// Agent number
         #[arg(value_name = "N", value_parser = clap::value_parser!(u64).range(1..))]
         index: u64,
     },
+    /// Show jump labels in the sidebar of the current window and focus it; a
+    /// label goes to its agent, Esc goes back
+    Hint,
     /// Toggle rule-based views for all sidebars, or explicitly turn them on/off.
     View {
         /// on: each window uses its matching view; off: show all agents
@@ -1536,6 +1539,7 @@ pub fn run() -> Result<()> {
             Some(SidebarAction::Jump { index }) => {
                 command::sidebar::navigate(command::sidebar::NavAction::Jump(index as usize))
             }
+            Some(SidebarAction::Hint) => command::sidebar::hint(),
             Some(SidebarAction::View { mode }) => {
                 command::sidebar::set_views_enabled(mode.as_deref())
             }

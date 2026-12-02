@@ -14,6 +14,8 @@ use super::layout_tree::{layout_after_sidebar_remove, reflow_after_sidebar_add};
 use super::{SIDEBAR_ROLE_VALUE, SidebarScope};
 
 const PENDING_SELECTION_OPTION: &str = "@workmux_sidebar_pending_selection";
+/// Fork: the pane `workmux sidebar hint` focused the sidebar from.
+const HINT_RETURN_OPTION: &str = "@workmux_sidebar_hint_return";
 
 fn parse_window_panes(output: &str) -> (Option<&str>, Option<&str>) {
     let mut sidebar_pane_id = None;
@@ -153,6 +155,81 @@ pub(crate) fn take_pending_selection(tmux: &TmuxHost, sidebar_pane_id: &str) -> 
         .filter(|value| !value.is_empty());
     clear_pending_selection(tmux, sidebar_pane_id);
     selection
+}
+
+/// Fork: show jump labels in the sidebar of the caller's window. The sidebar
+/// takes the focus, so it gets the keys, and learns which pane to give it
+/// back to; `;` turns the labels on there. A window without a sidebar gets a
+/// message instead.
+pub(crate) fn start_hint(tmux: &TmuxHost) -> Result<()> {
+    let window_id = super::current_window(tmux)?;
+    let caller = std::env::var("TMUX_PANE").ok();
+    let current_pane = tmux
+        .cmd()
+        .args(&[
+            "display-message",
+            "-p",
+            "-t",
+            caller.as_deref().unwrap_or(&window_id),
+            "#{pane_id}",
+        ])
+        .run_and_capture_stdout()?
+        .trim()
+        .to_string();
+    let Some(sidebar_pane_id) = find_sidebar_pane_in_window(tmux, &window_id)? else {
+        tmux.cmd()
+            .args(&["display-message", "workmux: no sidebar in this window"])
+            .run()?;
+        return Ok(());
+    };
+    if current_pane != sidebar_pane_id {
+        tmux.cmd()
+            .args(&[
+                "set-option",
+                "-p",
+                "-t",
+                &sidebar_pane_id,
+                HINT_RETURN_OPTION,
+                &current_pane,
+            ])
+            .run()?;
+        tmux.cmd()
+            .args(&["select-pane", "-t", &sidebar_pane_id])
+            .run()?;
+    }
+    // A bare `;` would end the tmux command.
+    tmux.cmd()
+        .args(&["send-keys", "-t", &sidebar_pane_id, "\\;"])
+        .run()?;
+    Ok(())
+}
+
+/// Fork: take the pane `start_hint` left on a sidebar.
+pub(crate) fn take_hint_return(tmux: &TmuxHost, sidebar_pane_id: &str) -> Option<String> {
+    let pane = tmux
+        .cmd()
+        .args(&[
+            "show-option",
+            "-pqv",
+            "-t",
+            sidebar_pane_id,
+            HINT_RETURN_OPTION,
+        ])
+        .run_and_capture_stdout()
+        .ok()
+        .map(|value| value.trim().to_string())
+        .filter(|value| !value.is_empty());
+    let _ = tmux
+        .cmd()
+        .args(&[
+            "set-option",
+            "-pu",
+            "-t",
+            sidebar_pane_id,
+            HINT_RETURN_OPTION,
+        ])
+        .run();
+    pane
 }
 
 /// Create a sidebar pane in a specific window (idempotent).
