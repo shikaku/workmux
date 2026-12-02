@@ -1504,8 +1504,8 @@ impl SidebarApp {
 
     /// Every row the selection can rest on but the agent of the sidebar's
     /// own window (the labels lead away from it), in the order they get
-    /// labels: row order, reversed with `bottom`, or out from that agent's
-    /// row with `nearest`.
+    /// labels: row order, or out from that agent's row with `nearest`. Rows
+    /// on screen come first, so the simplest keys are ones the user sees.
     fn hint_targets(&self) -> Vec<HintTarget> {
         let host = self
             .host_agent_idx
@@ -1517,9 +1517,6 @@ impl SidebarApp {
             .filter_map(|row| Some((row, self.hint_target_of_row(row)?)))
             .filter(|(_, target)| Some(target) != host.as_ref())
             .collect();
-        if self.hint_order == SidebarHintOrder::Bottom {
-            rows.reverse();
-        }
         // Without a row of its own agent the sidebar has nothing to start
         // from: top to bottom then.
         if self.hint_order == SidebarHintOrder::Nearest
@@ -1538,7 +1535,28 @@ impl SidebarApp {
             });
             rows = ranked.into_iter().map(|(_, row)| row).collect();
         }
+        // Stable: each part keeps the order above.
+        rows.sort_by_key(|(row, _)| !self.row_on_screen(*row));
         rows.into_iter().map(|(_, target)| target).collect()
+    }
+
+    /// Whether `row` was drawn whole in the list in the last frame. Before
+    /// the first one, no row is.
+    fn row_on_screen(&self, row: usize) -> bool {
+        let offset = self.list_state.offset();
+        let height = usize::from(self.list_area.height);
+        if row < offset {
+            return false;
+        }
+        match self.layout_mode {
+            SidebarLayoutMode::Compact => row - offset < height,
+            SidebarLayoutMode::Tiles => {
+                (offset..=row)
+                    .map(|above| self.tile_item_height(above))
+                    .sum::<usize>()
+                    <= height
+            }
+        }
     }
 
     /// The label drawn on `row` while hint mode is on.
@@ -3098,15 +3116,35 @@ mod grouping_tests {
     }
 
     #[test]
-    fn bottom_hint_labels_go_up_from_the_last_row() {
-        let mut app = hint_app();
-        app.hint_order = SidebarHintOrder::Bottom;
+    fn hint_labels_go_to_rows_on_screen_first() {
+        let mut app = app();
+        app.hint_keys = super::super::hint::HintKeys::parse(Some("123qwe"), Some(""));
+        app.hint_order = SidebarHintOrder::Nearest;
+        app.apply_snapshot(folding_snapshot(
+            None,
+            (1..=6)
+                .map(|n| active(agent(&format!("%{n}"), "api", "alpha")))
+                .collect(),
+        ));
+        // Rows 0-2 on screen, a line each; the own agent %5 sits below them.
+        app.layout_mode = SidebarLayoutMode::Compact;
+        app.list_area = Rect::new(0, 0, 30, 3);
+        app.host_agent_idx = Some(4);
         app.start_hint(None);
-        let labels: Vec<_> = (0..app.rows.len())
-            .map(|row| app.hint_label(row).map(|(label, _)| label.to_string()))
-            .collect();
-        // Header, agent, STALE rule, folded group
-        assert_eq!(labels, [None, Some("s".into()), None, Some("a".into())]);
+
+        let label = |pane: &str| {
+            app.hint
+                .as_ref()
+                .unwrap()
+                .label_of(&HintTarget::Agent(pane.into()))
+                .map(|(label, _)| label.to_string())
+        };
+        // On screen first, nearest first: %3, %2, %1; then %4 above, %6 below.
+        assert_eq!(label("%3").as_deref(), Some("1"));
+        assert_eq!(label("%2").as_deref(), Some("2"));
+        assert_eq!(label("%1").as_deref(), Some("3"));
+        assert_eq!(label("%4").as_deref(), Some("q"));
+        assert_eq!(label("%6").as_deref(), Some("w"));
     }
 
     #[test]
