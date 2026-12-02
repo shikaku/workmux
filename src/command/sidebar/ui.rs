@@ -1301,10 +1301,15 @@ fn hint_label_spans(app: &SidebarApp, row: usize, min_width: usize) -> Option<Ve
     Some(spans)
 }
 
-/// Fork: put a jump label over the first two columns of a line (a longer one
-/// pushes the rest along). The label takes the line's background where it
-/// has none of its own.
+/// Fork: put a jump label over the first columns of a line, as many as it
+/// takes but at least two: it covers what is under it, and the rest stays in
+/// place. The label takes the line's background where it has none of its own.
 fn overlay_label(spans: Vec<Span<'static>>, label: Vec<Span<'static>>) -> Vec<Span<'static>> {
+    let cover = label
+        .iter()
+        .map(|span| display_width(&span.content))
+        .sum::<usize>()
+        .max(2);
     let bg = spans.first().and_then(|span| span.style.bg);
     let mut out: Vec<Span<'static>> = label
         .into_iter()
@@ -1319,22 +1324,22 @@ fn overlay_label(spans: Vec<Span<'static>>, label: Vec<Span<'static>>) -> Vec<Sp
         .collect();
     let mut covered = 0;
     for span in spans {
-        if covered >= 2 {
+        if covered >= cover {
             out.push(span);
             continue;
         }
         let mut rest = String::new();
         for ch in span.content.chars() {
-            if covered >= 2 {
+            if covered >= cover {
                 rest.push(ch);
             } else {
                 covered += UnicodeWidthChar::width(ch).unwrap_or(0);
             }
         }
         // A wide character cut in half leaves a column to fill.
-        if covered > 2 {
-            rest.insert_str(0, &" ".repeat(covered - 2));
-            covered = 2;
+        if covered > cover {
+            rest.insert_str(0, &" ".repeat(covered - cover));
+            covered = cover;
         }
         if !rest.is_empty() {
             out.push(Span::styled(rest, span.style));
@@ -3121,6 +3126,45 @@ mod tests {
             lines.iter().any(|l| l.starts_with("▌ffa ios-refactor-ui")),
             "{lines:#?}"
         );
+    }
+
+    /// Fork: in a compact row a three-key label covers a column more, and
+    /// nothing moves.
+    #[test]
+    fn a_three_key_label_covers_the_compact_row_in_place() {
+        let mut app = tile_fixture();
+        app.layout_mode = SidebarLayoutMode::Compact;
+        app.hint_keys = super::super::hint::HintKeys::parse(Some("ab"), Some("f"));
+        app.host_agent_idx = None;
+        app.rebuild_rows();
+        // Cell symbols, row by row.
+        let cells = |app: &mut SidebarApp| {
+            let mut terminal = Terminal::new(TestBackend::new(30, 30)).unwrap();
+            terminal.draw(|f| render_sidebar(f, app)).unwrap();
+            let buffer = terminal.backend().buffer().clone();
+            (0..30)
+                .map(|y| {
+                    (0..30)
+                        .map(|x| buffer[(x, y)].symbol().to_string())
+                        .collect::<Vec<_>>()
+                })
+                .collect::<Vec<_>>()
+        };
+        let before = cells(&mut app);
+        app.start_hint(None);
+        let after = cells(&mut app);
+
+        let (row, col) = after
+            .iter()
+            .enumerate()
+            .find_map(|(y, line)| {
+                line.windows(3)
+                    .position(|w| w.concat() == "ffa")
+                    .map(|x| (y, x))
+            })
+            .unwrap_or_else(|| panic!("{after:#?}"));
+        // Everything after the label's columns is as it was.
+        assert_eq!(after[row][col + 3..], before[row][col + 3..]);
     }
 
     #[test]
