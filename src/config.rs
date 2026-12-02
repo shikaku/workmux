@@ -553,6 +553,8 @@ pub enum SidebarHintOrder {
     /// Top to bottom: a row keeps its label wherever the focus is.
     #[default]
     Top,
+    /// Bottom to top, for lists worked on at their end.
+    Bottom,
     /// Out from the row of the sidebar's own agent, above before below: the
     /// neighbors get the simplest keys.
     Nearest,
@@ -685,7 +687,8 @@ pub struct SidebarConfig {
     pub hint_prefix_keys: Option<String>,
 
     /// Fork: the order rows get jump labels in: "top" (default) top to
-    /// bottom, or "nearest", out from the row of the sidebar's own agent.
+    /// bottom, "bottom" bottom to top, or "nearest", out from the row of the
+    /// sidebar's own agent.
     pub hint_order: Option<SidebarHintOrder>,
 }
 
@@ -5343,6 +5346,8 @@ sidebar:
             global.clone().merge(Config::default()).sidebar.hint_order(),
             SidebarHintOrder::Nearest
         );
+        let bottom: Config = serde_yaml::from_str("sidebar:\n  hint_order: bottom\n").unwrap();
+        assert_eq!(bottom.sidebar.hint_order(), SidebarHintOrder::Bottom);
         let project: Config = serde_yaml::from_str("sidebar:\n  hint_order: top\n").unwrap();
         assert_eq!(
             global.merge(project).sidebar.hint_order(),

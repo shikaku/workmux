@@ -1504,7 +1504,8 @@ impl SidebarApp {
 
     /// Every row the selection can rest on but the agent of the sidebar's
     /// own window (the labels lead away from it), in the order they get
-    /// labels: row order, or out from that agent's row with `nearest`.
+    /// labels: row order, reversed with `bottom`, or out from that agent's
+    /// row with `nearest`.
     fn hint_targets(&self) -> Vec<HintTarget> {
         let host = self
             .host_agent_idx
@@ -1516,6 +1517,9 @@ impl SidebarApp {
             .filter_map(|row| Some((row, self.hint_target_of_row(row)?)))
             .filter(|(_, target)| Some(target) != host.as_ref())
             .collect();
+        if self.hint_order == SidebarHintOrder::Bottom {
+            rows.reverse();
+        }
         // Without a row of its own agent the sidebar has nothing to start
         // from: top to bottom then.
         if self.hint_order == SidebarHintOrder::Nearest
@@ -3091,6 +3095,18 @@ mod grouping_tests {
         assert_eq!(label("%1").as_deref(), Some("3"));
         assert_eq!(label("%5").as_deref(), Some("q"));
         assert_eq!(label("%6").as_deref(), Some("w"));
+    }
+
+    #[test]
+    fn bottom_hint_labels_go_up_from_the_last_row() {
+        let mut app = hint_app();
+        app.hint_order = SidebarHintOrder::Bottom;
+        app.start_hint(None);
+        let labels: Vec<_> = (0..app.rows.len())
+            .map(|row| app.hint_label(row).map(|(label, _)| label.to_string()))
+            .collect();
+        // Header, agent, STALE rule, folded group
+        assert_eq!(labels, [None, Some("s".into()), None, Some("a".into())]);
     }
 
     #[test]
