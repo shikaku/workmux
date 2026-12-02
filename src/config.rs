@@ -546,6 +546,18 @@ pub enum SidebarEnterAction {
     Select,
 }
 
+/// Fork: the order rows get jump labels in, the simplest keys first.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Deserialize, Serialize, Default)]
+#[serde(rename_all = "lowercase")]
+pub enum SidebarHintOrder {
+    /// Top to bottom: a row keeps its label wherever the focus is.
+    #[default]
+    Top,
+    /// Out from the row of the sidebar's own agent, below before above: the
+    /// neighbors get the simplest keys.
+    Nearest,
+}
+
 /// A named sidebar scope. Lists and filter fields are combined with OR.
 #[derive(Debug, Clone, Default, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
@@ -671,11 +683,19 @@ pub struct SidebarConfig {
     /// need. Empty: keys from the end of `hint_keys` become prefixes of
     /// two-key labels as needed. Default: "f".
     pub hint_prefix_keys: Option<String>,
+
+    /// Fork: the order rows get jump labels in: "top" (default) top to
+    /// bottom, or "nearest", out from the row of the sidebar's own agent.
+    pub hint_order: Option<SidebarHintOrder>,
 }
 
 impl SidebarConfig {
     pub fn enter_action(&self) -> SidebarEnterAction {
         self.enter_action.unwrap_or_default()
+    }
+
+    pub fn hint_order(&self) -> SidebarHintOrder {
+        self.hint_order.unwrap_or_default()
     }
 
     pub fn git_status(&self) -> bool {
@@ -3486,6 +3506,7 @@ impl Config {
                 .hint_prefix_keys
                 .clone()
                 .or(self.sidebar.hint_prefix_keys.clone()),
+            hint_order: project.sidebar.hint_order.or(self.sidebar.hint_order),
         };
 
         // Sandbox config: per-field override with nested struct merging
@@ -4219,9 +4240,9 @@ mod tests {
         ContainerDevice, DEFAULT_AGENT_COLUMNS, DEFAULT_WORKTREE_COLUMNS, DashboardLayout,
         ExtraMount, FileConfig, LayoutConfig, LimaConfig, NODE_MODULES_CLEANUP_SCRIPT,
         NetworkConfig, NetworkPolicy, PaneConfig, SandboxConfig, SandboxRuntime, SandboxTarget,
-        SidebarEnterAction, SidebarHeight, SidebarPosition, SidebarWidth, SplitDirection,
-        ToolchainMode, WindowPlacement, WorktreeColumn, is_agent_command, validate_domain,
-        validate_group_add_entry, validate_layouts_config,
+        SidebarEnterAction, SidebarHeight, SidebarHintOrder, SidebarPosition, SidebarWidth,
+        SplitDirection, ToolchainMode, WindowPlacement, WorktreeColumn, is_agent_command,
+        validate_domain, validate_group_add_entry, validate_layouts_config,
     };
     use super::{DashboardConfig, InputExitKey, RemoteConfig, RemoteIsolation};
     use crate::test_support;
@@ -5308,6 +5329,26 @@ sidebar:
         );
 
         assert!(serde_yaml::from_str::<Config>("sidebar:\n  enter_action: preview\n").is_err());
+    }
+
+    #[test]
+    fn sidebar_hint_order_defaults_parses_and_merges() {
+        assert_eq!(
+            Config::default().sidebar.hint_order(),
+            SidebarHintOrder::Top
+        );
+        let global: Config = serde_yaml::from_str("sidebar:\n  hint_order: nearest\n").unwrap();
+        assert_eq!(global.sidebar.hint_order(), SidebarHintOrder::Nearest);
+        assert_eq!(
+            global.clone().merge(Config::default()).sidebar.hint_order(),
+            SidebarHintOrder::Nearest
+        );
+        let project: Config = serde_yaml::from_str("sidebar:\n  hint_order: top\n").unwrap();
+        assert_eq!(
+            global.merge(project).sidebar.hint_order(),
+            SidebarHintOrder::Top
+        );
+        assert!(serde_yaml::from_str::<Config>("sidebar:\n  hint_order: mru\n").is_err());
     }
 
     #[test]

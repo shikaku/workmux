@@ -10,8 +10,8 @@ use std::sync::Arc;
 use std::time::{Duration, Instant};
 
 use crate::config::{
-    AgentIcons, Config, SidebarEnterAction, SidebarGroupBy, SidebarPosition, SidebarWidth,
-    StatusIcons, TemplatesConfig, ThemeConfig, ThemeMode,
+    AgentIcons, Config, SidebarEnterAction, SidebarGroupBy, SidebarHintOrder, SidebarPosition,
+    SidebarWidth, StatusIcons, TemplatesConfig, ThemeConfig, ThemeMode,
 };
 use crate::git::GitStatus;
 use crate::github::{CheckSummary, PrSummary};
@@ -336,6 +336,8 @@ pub struct SidebarApp {
     pub hint: Option<HintMode>,
     /// Fork: keys of the jump labels.
     pub(super) hint_keys: super::hint::HintKeys,
+    /// Fork: the order rows get jump labels in.
+    pub(super) hint_order: SidebarHintOrder,
     /// Area where the list was last rendered (for mouse hit testing)
     pub list_area: Rect,
     /// Band of the group header pinned above the list in the last frame;
@@ -437,6 +439,7 @@ impl SidebarApp {
             enter_action: SidebarEnterAction::Focus,
             hint: None,
             hint_keys: super::hint::HintKeys::default(),
+            hint_order: SidebarHintOrder::Top,
             list_area: Rect::default(),
             pinned_header_area: Rect::default(),
             window_prefix: "wm-".to_string(),
@@ -538,6 +541,7 @@ impl SidebarApp {
             enter_action: config.sidebar.enter_action(),
             hint: None,
             hint_keys: config.sidebar.hint_keys(),
+            hint_order: config.sidebar.hint_order(),
             list_area: Rect::default(),
             pinned_header_area: Rect::default(),
             window_prefix,
@@ -772,6 +776,7 @@ impl SidebarApp {
         self.dim_stale = cfg.sidebar.dim_stale();
         self.enter_action = cfg.sidebar.enter_action();
         self.hint_keys = cfg.sidebar.hint_keys();
+        self.hint_order = cfg.sidebar.hint_order();
         self.configured_group_by = cfg.sidebar.group_by();
     }
 
@@ -1497,18 +1502,39 @@ impl SidebarApp {
         }
     }
 
-    /// Every row the selection can rest on, in row order, but the agent of
-    /// the sidebar's own window: the labels lead away from it.
+    /// Every row the selection can rest on but the agent of the sidebar's
+    /// own window (the labels lead away from it), in the order they get
+    /// labels: row order, or out from that agent's row with `nearest`.
     fn hint_targets(&self) -> Vec<HintTarget> {
         let host = self
             .host_agent_idx
             .and_then(|idx| self.agents.get(idx))
             .map(|agent| HintTarget::Agent(agent.pane_id.clone()));
-        self.selectable_rows()
+        let mut rows: Vec<(usize, HintTarget)> = self
+            .selectable_rows()
             .into_iter()
-            .filter_map(|row| self.hint_target_of_row(row))
-            .filter(|target| Some(target) != host.as_ref())
-            .collect()
+            .filter_map(|row| Some((row, self.hint_target_of_row(row)?)))
+            .filter(|(_, target)| Some(target) != host.as_ref())
+            .collect();
+        // Without a row of its own agent the sidebar has nothing to start
+        // from: top to bottom then.
+        if self.hint_order == SidebarHintOrder::Nearest
+            && let Some(origin) = self.host_agent_idx.and_then(|idx| self.row_of_agent(idx))
+        {
+            // Steps count labeled rows, not rows: headers in between do not
+            // put a neighbor further away. The same step goes below first.
+            let above = rows.iter().filter(|(row, _)| *row < origin).count();
+            let mut ranked: Vec<_> = rows.into_iter().enumerate().collect();
+            ranked.sort_by_key(|(rank, _)| {
+                if *rank < above {
+                    (above - rank, true)
+                } else {
+                    (rank - above + 1, false)
+                }
+            });
+            rows = ranked.into_iter().map(|(_, row)| row).collect();
+        }
+        rows.into_iter().map(|(_, target)| target).collect()
     }
 
     /// The label drawn on `row` while hint mode is on.
@@ -3029,6 +3055,53 @@ mod grouping_tests {
 
         app.apply_snapshot(unfocused());
         assert!(app.hint.is_none());
+    }
+
+    #[test]
+    fn nearest_hint_labels_go_out_from_the_own_agent_below_first() {
+        let mut app = app();
+        app.hint_keys = super::super::hint::HintKeys::parse(Some("123qwe"), Some(""));
+        app.hint_order = SidebarHintOrder::Nearest;
+        app.apply_snapshot(folding_snapshot(
+            Some(SidebarGroupBy::Project),
+            vec![
+                active(agent("%1", "api", "alpha")),
+                active(agent("%2", "api", "beta")),
+                active(agent("%3", "api", "gamma")),
+                active(agent("%4", "mobile", "alpha")),
+                active(agent("%5", "mobile", "beta")),
+                active(agent("%6", "mobile", "gamma")),
+            ],
+        ));
+        // The sidebar's own agent is %3, the last of its group: the header
+        // of the next group in between does not push %4 further away.
+        app.host_agent_idx = Some(2);
+        app.start_hint(None);
+
+        let label = |pane: &str| {
+            app.hint
+                .as_ref()
+                .unwrap()
+                .label_of(&HintTarget::Agent(pane.into()))
+                .map(|(label, _)| label.to_string())
+        };
+        assert_eq!(label("%3"), None);
+        assert_eq!(label("%4").as_deref(), Some("1"));
+        assert_eq!(label("%2").as_deref(), Some("2"));
+        assert_eq!(label("%5").as_deref(), Some("3"));
+        assert_eq!(label("%1").as_deref(), Some("q"));
+        assert_eq!(label("%6").as_deref(), Some("w"));
+    }
+
+    #[test]
+    fn nearest_hint_labels_without_an_own_agent_go_top_down() {
+        let mut app = hint_app();
+        app.hint_order = SidebarHintOrder::Nearest;
+        app.start_hint(None);
+        let labels: Vec<_> = (0..app.rows.len())
+            .map(|row| app.hint_label(row).map(|(label, _)| label.to_string()))
+            .collect();
+        assert_eq!(labels, [None, Some("a".into()), None, Some("s".into())]);
     }
 
     #[test]
