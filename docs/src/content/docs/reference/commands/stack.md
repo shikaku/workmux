@@ -27,6 +27,45 @@ workmux stack capture <member> [-n <lines>]
 | `wait`    | Wait until the members' agents reach `--status` (`done` by default), with `--timeout` and `--any`.                                                                              |
 | `capture` | Print the last lines of a member's agent, 200 by default.                                                                                                                       |
 
+## JSON output
+
+`ls --json` prints an array of stacks, `info --json` one stack. Scripts may rely on `ls --json`: the fields below stay, and the changelog notes any change to them.
+
+```json
+[
+  {
+    "id": "feat-x-3f9a12bc",
+    "project": "shop",
+    "feature": "feat/x",
+    "members": [
+      {
+        "name": "main",
+        "repository": "web-ui",
+        "handle": "feat-x",
+        "branch": "feat/x",
+        "worktree": "/Users/user/code/web-ui__worktrees/feat-x",
+        "dir": "/Users/user/code/web-ui__worktrees/feat-x/packages/shop",
+        "is_current": false
+      }
+    ]
+  }
+]
+```
+
+- `id`: Stays the same while the stack exists, also across `rename`.
+- `project`: Name of the project the stack was created from.
+- `feature`: Branch of the main worktree.
+- `members`: The main worktree first, then the members in the order of the config. Only worktrees that still exist and still belong to the stack are listed, and a stack without them is left out.
+- `members[].name`: Member name, `main` for the main worktree.
+- `members[].repository`: Folder name of the member's main worktree, empty when git cannot tell it.
+- `members[].handle`: Name of the member's worktree, as other workmux commands take it.
+- `members[].branch`: Branch checked out in the worktree, `null` on a detached HEAD.
+- `members[].worktree`: Absolute path of the worktree root, as it was given when the stack was created. It may go through a symlink, so compare it with other paths after resolving both.
+- `members[].dir`: Absolute path of the member's project inside the worktree.
+- `members[].is_current`: Whether the command runs in this worktree. It depends on the current directory and is not part of the stable fields.
+
+`ls` reads the stacks of all projects from the workmux state directory, so the output does not depend on the directory it runs in, apart from `is_current`. It asks git about each member, but reads no project config and does not ask the multiplexer.
+
 ## Examples
 
 ```bash
