@@ -23,5 +23,7 @@ pub use config::StackConfig;
 pub use record::{StackMemberRecord, StackRecord};
 pub use scope::{find, find_by_path};
 
-/// The name of the worktree the stack was created from, among its members.
+/// What records written before the main member was named after the project
+/// call it. No member of a config may take it, or an old record would read
+/// it as the main one.
 pub const MAIN_MEMBER: &str = "main";

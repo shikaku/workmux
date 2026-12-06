@@ -170,7 +170,7 @@ class TestStackAdd:
         assert record == stack.record(stack.portal, "feat-x")
         assert record["project"] == "cms"
         assert record["feature"] == "feat/x"
-        assert [member["name"] for member in record["members"]] == ["main", "portal"]
+        assert [member["name"] for member in record["members"]] == ["cms", "portal"]
         main = record["members"][0]
         assert Path(main["dir"]) == Path(main["worktree"]) / "packages" / "cms"
 
@@ -213,7 +213,7 @@ class TestStackAdd:
         assert stack.git(ui, "branch", "--show-current") == "feat/x-ui"
         assert_window_exists(stack.env, "wm-feat-x-ui")
         members = stack.record(stack.shop, "feat-x-ui")["members"]
-        assert [member["name"] for member in members] == ["main", "portal", "ui"]
+        assert [member["name"] for member in members] == ["cms", "portal", "ui"]
 
     def test_name_goes_to_every_member(self, stack: Stack):
         stack.run("add feat/x --name short")
@@ -345,12 +345,22 @@ class TestStackAddRefusals:
 
         for problem in (
             "gone: no such directory",
-            "ui: shares the repository 'shop' with 'main'",
+            "ui: shares the repository 'shop' with 'cms'",
             "portal: a worktree for branch 'feat/x' already exists",
             "no stack member 'nobody'",
             "--only",
         ):
             assert problem in result.stderr
+        assert "feat/x" not in stack.branches(stack.shop)
+
+    def test_refuses_a_member_named_after_the_project(self, stack: Stack):
+        stack.configure(stack.cms, stack={"cms": "../../../portal"})
+
+        result = stack.run("add feat/x", expect_fail=True)
+
+        assert "cms: a stack member cannot have the name of the project" in (
+            result.stderr
+        )
         assert "feat/x" not in stack.branches(stack.shop)
 
     @pytest.mark.parametrize(
@@ -920,7 +930,7 @@ class TestStackRename:
         result = stack.run("rename feat-x feat-y", expect_fail=True)
 
         assert "nothing was renamed" in result.stderr
-        assert "main: " in result.stderr and "portal: " in result.stderr
+        assert "cms: " in result.stderr and "portal: " in result.stderr
         assert (stack.worktree(stack.shop, "feat-x") / ".git").exists()
         assert_window_exists(stack.env, "wm-feat-x")
 
@@ -1037,7 +1047,7 @@ class TestStackMerge:
             f"merge feat-x {strategy}", expect_fail=True, pre_run_env=editor
         )
 
-        assert "main: merged into 'main'" in result.stdout
+        assert "cms: merged into 'main'" in result.stdout
         assert "Not merged: portal" in result.stderr
         assert (stack.shop / "from-shop").exists()
         assert stack.worktree(stack.shop, "feat-x").exists()
@@ -1214,7 +1224,7 @@ class TestStackInfo:
         lines = result.stdout.splitlines()
         assert lines[0] == "feat/x (cms)"
         assert lines[1].split() == ["MEMBER", "REPO", "BRANCH", "PATH"]
-        assert lines[2].split()[:4] == ["main", "*", "shop", "feat/x"]
+        assert lines[2].split()[:4] == ["cms", "*", "shop", "feat/x"]
         assert lines[3].split()[:3] == ["portal", "portal", "feat/x"]
 
         portal = json.loads(
@@ -1223,6 +1233,10 @@ class TestStackInfo:
             ).stdout
         )
         assert [m["is_current"] for m in portal["members"]] == [False, True]
+        assert [(m["name"], m["main"]) for m in portal["members"]] == [
+            ("cms", True),
+            ("portal", False),
+        ]
         assert portal["members"][0]["dir"] == str(cms)
 
     @pytest.mark.parametrize("name", ["feat-x", "feat/x", "cms:feat/x"])
@@ -1275,7 +1289,7 @@ class TestStackInfo:
 
         result = stack.run("stack ls", cwd=stack.env.tmp_path)
 
-        assert "main, portal" in result.stdout
+        assert "cms, portal" in result.stdout
         assert "one" not in result.stdout.split()
         stacks = json.loads(stack.run("stack ls --json", cwd=stack.env.tmp_path).stdout)
         assert [s["feature"] for s in stacks] == ["two"]
@@ -1288,13 +1302,13 @@ class TestStackInfo:
         assert "feat/x:portal" in stack.run("list", cwd=stack.portal).stdout
         out = stack.run("list").stdout
         assert "STACK" in out
-        assert "feat/x:main" in out
+        assert "feat/x:cms" in out
 
         entries = json.loads(stack.run("list --json").stdout)
         places = {e["handle"]: e.get("stack") for e in entries}
         assert places["alone"] is None
         assert places["feat-x"]["project"] == "cms"
-        assert places["feat-x"]["member"] == "main"
+        assert places["feat-x"]["member"] == "cms"
 
 
 class TestStackAgents:
@@ -1331,18 +1345,61 @@ class TestStackAgents:
 
     def test_send_to_itself_is_refused(self, agents: Stack):
         result = agents.run(
-            "stack send main hi",
+            "stack send cms hi",
             cwd=agents.worktree(agents.shop, "feat-x"),
             expect_fail=True,
         )
         assert "nothing sent" in result.stderr
+
+    def test_an_old_stack_with_a_member_named_like_the_project_keeps_main(
+        self, stack: Stack
+    ):
+        """Before the main worktree took the project's name, a member of the
+        config could have it; such a stack keeps `main` for the main one."""
+        stack.run("add feat/x -b")
+        cwd = stack.worktree(stack.shop, "feat-x")
+        stack_id = stack.git(stack.shop, "config", "workmux.worktree.feat-x.stack")
+        path = (
+            Path(stack.env.env["XDG_STATE_HOME"])
+            / "workmux"
+            / "stacks"
+            / f"{stack_id}.json"
+        )
+        record = json.loads(path.read_text())
+        for member, old_name in zip(record["members"], ["main", "cms"]):
+            member.pop("main", None)
+            member["name"] = old_name
+        path.write_text(json.dumps(record))
+
+        info = json.loads(stack.run("stack info --json", cwd=cwd).stdout)
+        assert [(m["name"], m["main"]) for m in info["members"]] == [
+            ("main", True),
+            ("cms", False),
+        ]
+        result = stack.run("stack send cms hi", cwd=cwd, expect_fail=True)
+        assert "No agent running in worktree 'cms'" in result.stderr
+        result = stack.run("stack send main hi", cwd=cwd, expect_fail=True)
+        assert "this command runs in" in result.stderr
+
+        stack.run("rename feat-x feat-y")
+        renamed = stack.record(stack.shop, "feat-y")["members"]
+        assert [(m["name"], Path(m["worktree"]).name) for m in renamed] == [
+            ("main", "feat-y"),
+            ("cms", "feat-y"),
+        ]
+        assert [Path(m["worktree"]).parent.name for m in renamed] == [
+            "shop__worktrees",
+            "portal__worktrees",
+        ]
 
     def test_unknown_member_and_missing_agent(self, stack: Stack):
         stack.run("add feat/x -b")
         cwd = stack.worktree(stack.shop, "feat-x")
 
         result = stack.run("stack send nobody hi", cwd=cwd, expect_fail=True)
-        assert "no member 'nobody' (members: main, portal)" in result.stderr
+        assert "no member 'nobody' (members: cms, portal)" in result.stderr
+        result = stack.run("stack send main hi", cwd=cwd, expect_fail=True)
+        assert "no member 'main' (members: cms, portal)" in result.stderr
         result = stack.run("stack send portal hi", cwd=cwd, expect_fail=True)
         assert result.exit_code == 5
         assert "No agent running in worktree 'portal'" in result.stderr
@@ -1361,10 +1418,10 @@ class TestStackAgents:
         for window in AGENT_WINDOWS:
             stabilize_tmux_pane(agents.env, window)
         result = agents.run(
-            "stack wait main portal portal --timeout 20",
+            "stack wait cms portal portal --timeout 20",
             cwd=agents.worktree(agents.shop, "feat-x"),
         )
-        assert "main: done" in result.stderr
+        assert "cms: done" in result.stderr
         assert "portal: done" in result.stderr
 
         result = agents.run(
@@ -1486,10 +1543,10 @@ class TestStackRebase:
 
         assert (shop / "base-shop").exists()
         assert (portal / "base-portal").exists()
-        assert "main: rebased onto 'main'" in result.stdout
+        assert "cms: rebased onto 'main'" in result.stdout
         assert "portal: rebased onto 'main'" in result.stdout
         result = stack.run("rebase feat-x", cwd=portal)
-        assert "main: already on 'main'" in result.stdout
+        assert "cms: already on 'main'" in result.stdout
         assert "portal: already on 'main'" in result.stdout
 
     def test_conflict_leaves_the_others_rebased_until_the_rerun(self, stack: Stack):
@@ -1500,7 +1557,7 @@ class TestStackRebase:
         result = stack.run("rebase feat-x", expect_fail=True)
 
         assert (shop / "base-shop").exists()
-        assert "main: rebased onto 'main'" in result.stdout
+        assert "cms: rebased onto 'main'" in result.stdout
         assert "Rebase stopped on a conflict" in result.stderr
         assert "Not rebased: portal" in result.stderr
 
@@ -1511,7 +1568,7 @@ class TestStackRebase:
         stack.git(portal, "-c", "core.editor=true", "rebase", "--continue")
 
         result = stack.run("rebase feat-x")
-        assert "main: already on 'main'" in result.stdout
+        assert "cms: already on 'main'" in result.stdout
         assert "portal: already on 'main'" in result.stdout
         assert (portal / "base-portal").exists()
 
@@ -1631,7 +1688,7 @@ class TestStackDashboard:
 
         dashboard = open_dashboard(stack.cms, tab="agents")
 
-        screen = dashboard.wait("feat/x:main", "feat/x:portal", "solo")
+        screen = dashboard.wait("feat/x:cms", "feat/x:portal", "solo")
         solo = next(line for line in screen.splitlines() if " solo " in line)
         assert "feat/x" not in solo
 
@@ -1807,7 +1864,7 @@ class TestStackDashboard:
         cms = stack.worktree(stack.shop, "feat-x") / "packages" / "cms"
         assert "PORT=3900" in (cms / "peer.env").read_text()
         record = stack.record(stack.portal, "feat-x")
-        assert [member["name"] for member in record["members"]] == ["main", "portal"]
+        assert [member["name"] for member in record["members"]] == ["cms", "portal"]
         dashboard.wait("Created worktree")
         assert "NOISE" not in dashboard.screen()
         assert (stack.env.tmp_path / "dash-err").read_text() == ""

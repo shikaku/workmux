@@ -80,9 +80,7 @@ impl StackConfig {
                 ));
             }
             if name == MAIN_MEMBER {
-                return Err(format!(
-                    "stack member name '{MAIN_MEMBER}' is taken by the project itself"
-                ));
+                return Err(format!("stack member name '{MAIN_MEMBER}' is reserved"));
             }
             if member.path.trim().is_empty() {
                 return Err(format!("stack member '{name}' has an empty path"));
@@ -232,7 +230,7 @@ mod tests {
     #[test]
     fn rejects_bad_members() {
         for (yaml, message) in [
-            ("main: ../x", "taken by the project itself"),
+            ("main: ../x", "is reserved"),
             ("'a b': ../x", "must start with a letter"),
             ("a: ''", "empty path"),
             ("a: { path: ../x, suffix: '' }", "empty suffix"),

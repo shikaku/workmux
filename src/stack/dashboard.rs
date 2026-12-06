@@ -169,7 +169,7 @@ impl Removal {
             .map(|member| {
                 let target = Target::of_member(member)?;
                 Ok(RemovalMember {
-                    name: record.member_label(&member.name),
+                    name: member.name.clone(),
                     path: canon_or_self(&member.worktree),
                     // What cannot be told may be there.
                     uncommitted: git::has_uncommitted_changes(&member.worktree).unwrap_or(true),
@@ -200,7 +200,7 @@ pub fn remove(worktree: &Path, keep_branch: bool, force: bool) -> Result<rm::Sum
             if git::has_uncommitted_changes(&member.worktree)? {
                 bail!(
                     "{} has uncommitted changes now, nothing was removed",
-                    record.member_label(&member.name)
+                    member.name.clone()
                 );
             }
         }
@@ -286,9 +286,7 @@ impl Progress {
                 .map(str::to_string))
             });
             let reason = kept.unwrap_or_else(|error| Some(format!("{error:#}")));
-            kept_by.extend(
-                reason.map(|reason| format!("{}: {reason}", record.member_label(&member.name))),
-            );
+            kept_by.extend(reason.map(|reason| format!("{}: {reason}", member.name)));
         }
         Self {
             feature: record.feature.clone(),
@@ -321,19 +319,11 @@ impl Target {
 }
 
 impl StackRecord {
-    /// The names of the members, the main one by its project.
+    /// The names of the members.
     fn label(&self) -> String {
         self.live_members()
-            .map(|member| self.member_label(&member.name))
+            .map(|member| member.name.as_str())
             .collect::<Vec<_>>()
             .join(", ")
-    }
-
-    pub(super) fn member_label(&self, name: &str) -> String {
-        if name == super::MAIN_MEMBER {
-            self.project.clone()
-        } else {
-            name.to_string()
-        }
     }
 }

@@ -9,10 +9,10 @@ use std::path::{Path, PathBuf};
 
 use anyhow::{Context, Result, bail};
 
+use super::StackConfig;
 use super::config::StackMember;
 use super::record::{StackMemberRecord, StackRecord};
 use super::scope::handle_of;
-use super::{MAIN_MEMBER, StackConfig};
 use crate::command::args::StackArgs;
 use crate::config::{Config, ConfigLocation, MuxMode};
 use crate::git;
@@ -159,6 +159,13 @@ impl PlannedStack {
             }
         }
         errors.extend(branch_conflicts(&members, request));
+        let project = project_name(request);
+        if let Some(member) = config.members().iter().find(|m| m.name == project) {
+            errors.push(format!(
+                "{}: a stack member cannot have the name of the project itself",
+                member.name
+            ));
+        }
 
         if !errors.is_empty() {
             bail!(
@@ -167,10 +174,7 @@ impl PlannedStack {
                 errors.join("\n  ")
             );
         }
-        Ok(Self {
-            project: project_name(request),
-            members,
-        })
+        Ok(Self { project, members })
     }
 
     /// Say what would be created.
@@ -273,7 +277,8 @@ impl ProvisionedStack {
         };
         let handle = handle_of(&worktree)?;
         let mut records = vec![StackMemberRecord {
-            name: MAIN_MEMBER.to_string(),
+            name: self.project.clone(),
+            main: true,
             handle: handle.clone(),
             branch: branch.to_string(),
             dir: project_dir(&worktree, &main.config_rel_dir),
@@ -336,7 +341,7 @@ impl ReadyStack {
     pub fn open(mut self, request: &OpenRequest) -> Result<()> {
         let mut errors = Vec::new();
         for member in self.record.live_members() {
-            if member.name == MAIN_MEMBER {
+            if member.is_main() {
                 continue;
             }
             let prompt = self
@@ -488,8 +493,9 @@ fn member_base(context: &WorkflowContext, request: &AddRequest) -> Result<Option
 
 /// Two worktrees of one repository need different branches and directories.
 fn branch_conflicts(members: &[PlannedMember], request: &AddRequest) -> Vec<String> {
+    let project = project_name(request);
     let mut taken = vec![(
-        MAIN_MEMBER,
+        project.as_str(),
         &request.main.git_common_dir,
         request.branch,
         request.handle,
@@ -549,6 +555,7 @@ fn provision_member(member: &PlannedMember, options: &SetupOptions) -> Result<St
     )?;
     Ok(StackMemberRecord {
         name: member.name.clone(),
+        main: false,
         handle: result.resolved_handle,
         branch: result.branch_name,
         worktree: result.worktree_path,
@@ -665,7 +672,7 @@ fn member_list(record: &StackRecord) -> String {
     record
         .members
         .iter()
-        .filter(|member| member.name != MAIN_MEMBER)
+        .filter(|member| !member.is_main())
         .map(|member| format!("'{}'", member.name))
         .collect::<Vec<_>>()
         .join(", ")

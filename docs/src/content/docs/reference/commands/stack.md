@@ -3,7 +3,7 @@ title: "stack"
 description: Show the worktrees of a stack and talk to their agents
 ---
 
-Shows the worktrees of a [stack](/guide/stacks/) and addresses their agents by member name. The worktree the stack was created from is the member `main`.
+Shows the worktrees of a [stack](/guide/stacks/) and addresses their agents by member name. The worktree the stack was created from is the member named after its project, as the sidebar shows it.
 
 ```bash
 workmux stack info [name] [--json]
@@ -39,7 +39,8 @@ workmux stack capture <member> [-n <lines>]
     "feature": "feat/x",
     "members": [
       {
-        "name": "main",
+        "name": "shop",
+        "main": true,
         "repository": "web-ui",
         "handle": "feat-x",
         "branch": "feat/x",
@@ -56,7 +57,8 @@ workmux stack capture <member> [-n <lines>]
 - `project`: Name of the project the stack was created from.
 - `feature`: Branch of the main worktree.
 - `members`: The main worktree first, then the members in the order of the config. Only worktrees that still exist and still belong to the stack are listed, and a stack without them is left out.
-- `members[].name`: Member name, `main` for the main worktree.
+- `members[].name`: Member name, the project's for the main worktree. A stack created before the main worktree took the project's name, from a config with a member of that name, keeps `main` for it.
+- `members[].main`: Whether this is the worktree the stack was created from. It comes first while it exists.
 - `members[].repository`: Folder name of the member's main worktree, empty when git cannot tell it.
 - `members[].handle`: Name of the member's worktree, as other workmux commands take it.
 - `members[].branch`: Branch checked out in the worktree, `null` on a detached HEAD.
