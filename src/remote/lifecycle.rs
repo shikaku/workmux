@@ -809,9 +809,16 @@ pub(super) fn open_window_after(
     }
 
     if focus {
-        mux.select_pane(focus_pane.as_deref().unwrap_or(&pane_ids[0]))?;
+        let focus_pane = focus_pane.as_deref().unwrap_or(&pane_ids[0]);
+        mux.select_pane(focus_pane)?;
         if record.window_session.is_none() || after.is_some() {
             mux.select_window("", &record.window_name)?;
+        } else if let Err(error) = mux.show_pane_to_caller(focus_pane) {
+            // The window is there; only the caller's client did not follow.
+            eprintln!(
+                "warning: could not show window '{}' in its session: {error:#}",
+                record.window_name
+            );
         }
     }
     if let Some(zoom) = zoom_pane {

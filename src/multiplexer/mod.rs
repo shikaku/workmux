@@ -495,6 +495,13 @@ pub trait Multiplexer: Send + Sync {
     /// Select (focus) a pane by ID
     fn select_pane(&self, pane_id: &str) -> Result<()>;
 
+    /// Make the window of `pane_id` the current one of its session and take
+    /// the client of the command's own session there, when it has one.
+    /// Returns whether a client was switched. No other client is moved.
+    fn show_pane_to_caller(&self, pane_id: &str) -> Result<bool> {
+        self.select_pane(pane_id).map(|()| false)
+    }
+
     /// Zoom (fullscreen) a pane by ID.
     /// Only supported by tmux. Other backends silently ignore this.
     fn zoom_pane(&self, _pane_id: &str) -> Result<()> {

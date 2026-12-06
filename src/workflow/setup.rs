@@ -355,6 +355,22 @@ pub fn setup_environment(
                 mux.select_pane(&focus_pane_id)?;
                 if options.window_session_name.is_none() {
                     mux.select_window(prefix, target_window_name)?;
+                } else {
+                    // The parent session may not be the caller's, so its
+                    // client follows the window there, as with `open`.
+                    // Without one (a script, a detached session) the window
+                    // only becomes the current one of its session.
+                    match mux.show_pane_to_caller(&focus_pane_id) {
+                        Ok(switched) => debug!(
+                            pane = %focus_pane_id,
+                            switched,
+                            "setup_environment:showed the window in its parent session"
+                        ),
+                        Err(error) => eprintln!(
+                            "warning: could not show window '{mux_target_full_name}' in its \
+                             session: {error:#}"
+                        ),
+                    }
                 }
             }
             MuxMode::Session => {

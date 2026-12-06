@@ -342,6 +342,30 @@ class TestWorktreeCreation:
         ).stdout.splitlines()
         assert get_window_name(branch_name) in windows
 
+    @pytest.mark.tmux_only
+    def test_parent_session_without_client_keeps_the_window_selected(
+        self, mux_server: MuxEnvironment, workmux_exe_path, mux_repo_path
+    ):
+        """Without --background and without a client to switch, add still
+        succeeds and selects the new window inside the parent session."""
+        env = cast(TmuxEnvironment, mux_server)
+        branch_name = "feature-no-client"
+        parent_session = "other"
+
+        write_workmux_config(mux_repo_path)
+        env.tmux(["new-session", "-d", "-s", parent_session])
+        run_workmux_command(
+            env,
+            workmux_exe_path,
+            mux_repo_path,
+            f"add {branch_name} --parent-session {parent_session}",
+        )
+
+        current = env.tmux(
+            ["display-message", "-p", "-t", f"={parent_session}:", "#{window_name}"]
+        ).stdout.strip()
+        assert current == get_window_name(branch_name)
+
     def test_add_from_inside_worktree_creates_sibling_worktree(
         self, mux_server: MuxEnvironment, workmux_exe_path, mux_repo_path
     ):

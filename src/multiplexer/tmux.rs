@@ -251,6 +251,20 @@ fn parse_sidebar_snapshot(output: &str) -> Result<TmuxSidebarSnapshot> {
     Ok(snapshot)
 }
 
+/// The name of the most recently active client in `list-clients` output of
+/// `#{client_activity}<TAB>#{client_name}` lines.
+fn most_recent_client(output: &str) -> Option<String> {
+    output
+        .lines()
+        .filter_map(|line| {
+            let (activity, name) = line.split_once('\t')?;
+            Some((activity.trim().parse::<u64>().ok()?, name))
+        })
+        .filter(|(_, name)| !name.is_empty())
+        .max_by_key(|(activity, _)| *activity)
+        .map(|(_, name)| name.to_string())
+}
+
 fn parse_window_ownership_record(line: &str) -> Option<WindowOwnershipRecord> {
     let line = line
         .strip_prefix(LIVE_PANE_RECORD_SEPARATOR)
@@ -722,6 +736,30 @@ impl TmuxBackend {
             Some(session) => format!("={}:={}", session, target.full_name),
             None => format!("={}", target.full_name),
         }
+    }
+
+    /// The client attached to the session the command runs in (that of
+    /// `$TMUX_PANE`, else of `$TMUX`, which a popup has), the most recently
+    /// active one if several are.
+    fn caller_client(&self) -> Option<String> {
+        let location = self.location_target()?;
+        let session = self
+            .tmux_query(&["display-message", "-p", "-t", &location, "#{session_id}"])
+            .ok()?;
+        let session = session.trim();
+        if session.is_empty() {
+            return None;
+        }
+        let clients = self
+            .tmux_query(&[
+                "list-clients",
+                "-t",
+                session,
+                "-F",
+                "#{client_activity}\t#{client_name}",
+            ])
+            .ok()?;
+        most_recent_client(&clients)
     }
 
     /// Close command for a session name, preferring `destination` for any
@@ -1349,8 +1387,13 @@ impl Multiplexer for TmuxBackend {
 
     fn select_window_target(&self, target: &WindowTarget) -> Result<()> {
         let target_arg = Self::window_target_arg(target);
-        self.tmux_cmd(&["switch-client", "-t", &target_arg])
-            .or_else(|_| self.tmux_cmd(&["select-window", "-t", &target_arg]))
+        // Only the caller's client moves, see show_pane_to_caller.
+        match self.caller_client() {
+            Some(client) => self
+                .tmux_cmd(&["switch-client", "-c", &client, "-t", &target_arg])
+                .or_else(|_| self.tmux_cmd(&["select-window", "-t", &target_arg])),
+            None => self.tmux_cmd(&["select-window", "-t", &target_arg]),
+        }
     }
 
     fn window_exists(&self, prefix: &str, name: &str) -> Result<bool> {
@@ -1464,6 +1507,17 @@ impl Multiplexer for TmuxBackend {
 
     fn select_pane(&self, pane_id: &str) -> Result<()> {
         self.tmux_cmd(&["select-pane", "-t", pane_id])
+    }
+
+    fn show_pane_to_caller(&self, pane_id: &str) -> Result<bool> {
+        self.tmux_cmd(&["select-window", "-t", pane_id])?;
+        // Without -c, switch-client takes the most recently active client of
+        // any session when the caller's has none, so name the client.
+        let Some(client) = self.caller_client() else {
+            return Ok(false);
+        };
+        self.tmux_cmd(&["switch-client", "-c", &client, "-t", pane_id])?;
+        Ok(true)
     }
 
     fn zoom_pane(&self, pane_id: &str) -> Result<()> {
@@ -1789,6 +1843,18 @@ fn inject_status_format(format: &str) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn most_recent_client_takes_the_latest_activity() {
+        let output = "100\t/dev/ttys001\n300\t/dev/ttys003\n200\t/dev/ttys002\n";
+        assert_eq!(most_recent_client(output).as_deref(), Some("/dev/ttys003"));
+    }
+
+    #[test]
+    fn most_recent_client_is_none_without_clients() {
+        assert_eq!(most_recent_client(""), None);
+        assert_eq!(most_recent_client("garbage\n"), None);
+    }
 
     const LIVE_PANE_LINE: &str = "%7\t12345\tnode\t/repo\tWorking\tmain\twork\t$1\t@2\t4";
 
