@@ -17,7 +17,7 @@ pub struct Seat {
     pub stack: String,
     /// Handle of the main worktree.
     pub title: String,
-    /// Name of the member, of the project for the main one.
+    /// Name of the member, the project's for the main one.
     pub member: String,
     /// Position among the members, the main one first.
     pub rank: usize,
@@ -103,7 +103,7 @@ impl Index {
                         Seat {
                             stack: record.id.clone(),
                             title: record.main_handle(member).to_string(),
-                            member: record.member_label(&member.name),
+                            member: member.name.clone(),
                             rank,
                             place: format!("{}:{}", record.feature, member.name),
                         },
@@ -188,8 +188,10 @@ mod tests {
         );
         let stacks = root.join("stacks");
         std::fs::create_dir_all(&stacks).unwrap();
+        // Written as before the main member was named after the project.
         let member = |name: &str, worktree: &Path| StackMemberRecord {
             name: name.to_string(),
+            main: false,
             handle: "feat-x".to_string(),
             branch: "feat/x".to_string(),
             worktree: worktree.to_path_buf(),
@@ -243,7 +245,7 @@ mod tests {
                 title: "feat-x".to_string(),
                 member: "cms".to_string(),
                 rank: 0,
-                place: "feat/x:main".to_string(),
+                place: "feat/x:cms".to_string(),
             })
         );
         assert_eq!(fixture.index().seat(&fixture.repo), None);

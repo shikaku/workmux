@@ -4,8 +4,8 @@ use std::path::Path;
 
 use anyhow::{Result, anyhow};
 
+use super::add::target_name;
 use super::record::{StackMemberRecord, StackRecord};
-use super::{MAIN_MEMBER, add::target_name};
 use crate::config::{Config, ConfigLocation, MuxMode};
 use crate::git;
 use crate::multiplexer::util::prefixed;
@@ -67,7 +67,7 @@ pub fn same_path(a: &Path, b: &Path) -> bool {
 
 impl StackMemberRecord {
     pub fn is_main(&self) -> bool {
-        self.name == MAIN_MEMBER
+        self.main
     }
 
     /// The member's own config and repository, wherever the command runs.

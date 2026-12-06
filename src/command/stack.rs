@@ -45,7 +45,8 @@ enum StackCommand {
     ///
     /// Like `workmux send`, with the same error names and exit codes.
     Send {
-        /// Member name; the worktree the stack was created from is `main`
+        /// Member name; the worktree the stack was created from goes by its
+        /// project's name
         member: String,
 
         /// Text to send (reads from --file or stdin if omitted)
@@ -201,6 +202,8 @@ struct JsonStack {
 #[derive(Serialize)]
 struct JsonMember {
     name: String,
+    /// Whether this is the worktree the stack was created from.
+    main: bool,
     repository: String,
     handle: String,
     branch: Option<String>,
@@ -226,6 +229,7 @@ impl JsonMember {
     fn new(member: &StackMemberRecord) -> Self {
         Self {
             name: member.name.clone(),
+            main: member.main,
             repository: git::project_identity(&member.worktree)
                 .0
                 .unwrap_or_default(),

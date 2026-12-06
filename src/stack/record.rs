@@ -15,7 +15,11 @@ pub(super) const META_KEY: &str = "stack";
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct StackMemberRecord {
+    /// The member's name in the config; the project's for the main one.
     pub name: String,
+    /// Whether this is the worktree the stack was created from.
+    #[serde(default)]
+    pub main: bool,
     pub handle: String,
     pub branch: String,
     /// Root of the worktree.
@@ -25,6 +29,7 @@ pub struct StackMemberRecord {
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(from = "StoredStackRecord")]
 pub struct StackRecord {
     pub id: String,
     /// Name of the project the stack was created from.
@@ -33,6 +38,41 @@ pub struct StackRecord {
     pub feature: String,
     /// The main worktree first, then the members in the order of the config.
     pub members: Vec<StackMemberRecord>,
+}
+
+/// A record as stored. One written before the main member was named after
+/// the project calls it `main`, and has no `main` flag. Then a config could
+/// still give another member the project's name; such a record keeps `main`
+/// for the main member, so that no two members share a name.
+#[derive(Deserialize)]
+struct StoredStackRecord {
+    id: String,
+    project: String,
+    feature: String,
+    members: Vec<StackMemberRecord>,
+}
+
+impl From<StoredStackRecord> for StackRecord {
+    fn from(stored: StoredStackRecord) -> Self {
+        let mut members = stored.members;
+        if !members.iter().any(|member| member.main) {
+            let taken = members.iter().any(|member| member.name == stored.project);
+            for member in &mut members {
+                if member.name == super::MAIN_MEMBER {
+                    member.main = true;
+                    if !taken {
+                        member.name = stored.project.clone();
+                    }
+                }
+            }
+        }
+        Self {
+            id: stored.id,
+            project: stored.project,
+            feature: stored.feature,
+            members,
+        }
+    }
 }
 
 impl StackRecord {
@@ -175,4 +215,59 @@ fn state_path(id: &str) -> Result<PathBuf> {
     Ok(crate::xdg::state_dir()?
         .join("stacks")
         .join(format!("{id}.json")))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn an_old_record_names_its_main_member_after_the_project() {
+        let json = r#"{"id":"feat-x-1","project":"portal-cms","feature":"feat/x","members":[
+            {"name":"main","handle":"feat-x","branch":"feat/x","worktree":"/w/a","dir":"/w/a"},
+            {"name":"portal","handle":"feat-x-portal","branch":"feat/x","worktree":"/w/b","dir":"/w/b"}
+        ]}"#;
+        let record: StackRecord = serde_json::from_str(json).unwrap();
+        let names: Vec<(&str, bool)> = record
+            .members
+            .iter()
+            .map(|member| (member.name.as_str(), member.main))
+            .collect();
+        assert_eq!(names, [("portal-cms", true), ("portal", false)]);
+    }
+
+    #[test]
+    fn an_old_record_whose_member_has_the_projects_name_keeps_main() {
+        let json = r#"{"id":"feat-x-1","project":"cms","feature":"feat/x","members":[
+            {"name":"main","handle":"feat-x","branch":"feat/x","worktree":"/w/a","dir":"/w/a"},
+            {"name":"cms","handle":"feat-x-cms","branch":"feat/x","worktree":"/w/b","dir":"/w/b"}
+        ]}"#;
+        let record: StackRecord = serde_json::from_str(json).unwrap();
+        let names: Vec<(&str, bool)> = record
+            .members
+            .iter()
+            .map(|member| (member.name.as_str(), member.main))
+            .collect();
+        assert_eq!(names, [("main", true), ("cms", false)]);
+    }
+
+    #[test]
+    fn a_new_record_keeps_its_names() {
+        let member = |name: &str, main: bool| StackMemberRecord {
+            name: name.to_string(),
+            main,
+            handle: "feat-x".to_string(),
+            branch: "feat/x".to_string(),
+            worktree: PathBuf::from("/w/a"),
+            dir: PathBuf::from("/w/a"),
+        };
+        let record = StackRecord {
+            id: "feat-x-1".to_string(),
+            project: "cms".to_string(),
+            feature: "feat/x".to_string(),
+            members: vec![member("cms", true), member("main-api", false)],
+        };
+        let json = serde_json::to_string(&record).unwrap();
+        assert_eq!(serde_json::from_str::<StackRecord>(&json).unwrap(), record);
+    }
 }

@@ -23,7 +23,7 @@ workmux add feat/x          # shop and portal
 workmux add feat/x --only   # shop alone, an ordinary worktree
 ```
 
-Each entry is a member name and the directory of its project. A relative path starts at the directory of the config in the main worktree; `~` and absolute paths work too. Names consist of letters, digits, `-` and `_`. The project itself is `main`.
+Each entry is a member name and the directory of its project. A relative path starts at the directory of the config in the main worktree; `~` and absolute paths work too. Names consist of letters, digits, `-` and `_`. The project itself is a member too, under its own name: the folder of its config (`cms` for `packages/cms`), or the repository's for a config at its root. No other member may take that name, nor `main`.
 
 The section only works in a project config, and a member's own `stack` section is not followed.
 
@@ -106,7 +106,7 @@ workmux stack ls             # stacks of all projects
 
 ### Talking to agents
 
-Address the agent of a member by its name, the main worktree's by `main`:
+Address the agent of a member by its name, the main worktree's by the project's:
 
 ```bash
 workmux stack send portal "the API now returns total, show it"

@@ -92,18 +92,26 @@ fn describe<'a>(stacks: impl IntoIterator<Item = &'a StackRecord>) -> String {
 }
 
 impl StackRecord {
-    /// The member `name`, whose worktree exists.
+    /// The member `name`, whose worktree exists; the main one goes by the
+    /// project's name.
     pub fn member(&self, name: &str) -> Result<&StackMemberRecord> {
-        self.live_members()
-            .find(|member| member.name == name)
-            .ok_or_else(|| {
+        let mut found = self.live_members().filter(|member| member.name == name);
+        match (found.next(), found.next()) {
+            (Some(member), None) => Ok(member),
+            (Some(_), Some(_)) => bail!(
+                "The stack '{}' has more than one member named '{name}': the project and a \
+                 member of its config; rename that member",
+                self.feature
+            ),
+            (None, _) => {
                 let names: Vec<&str> = self.live_members().map(|m| m.name.as_str()).collect();
-                anyhow!(
+                bail!(
                     "The stack '{}' has no member '{name}' (members: {})",
                     self.feature,
                     names.join(", ")
                 )
-            })
+            }
+        }
     }
 
     /// Whether the command runs in the worktree of `member`.

@@ -204,7 +204,8 @@ alone closes the dev server): do that only when the user asks for it.
 A project can list projects of other repositories in the `stack` section of
 its `.workmux.yaml`. `workmux add` there creates a worktree in each
 repository, on one branch: the **members** of the stack. The worktree the
-stack was created from is the member `main`.
+stack was created from is a member named after its project (as the sidebar
+shows it), not `main`.
 
 ```bash
 workmux stack info              # members of the current worktree's stack

@@ -190,7 +190,7 @@ impl Step {
             index: record
                 .members
                 .iter()
-                .position(|other| other.name == member.name)
+                .position(|other| other.worktree == member.worktree)
                 .context("The member is not in the record")?,
             name: member.name.clone(),
             new_path: old_path.with_file_name(&new_handle),
