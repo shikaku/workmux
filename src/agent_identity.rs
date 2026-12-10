@@ -170,6 +170,12 @@ fn classify_by_command(raw: &str, stem: &str) -> Option<AgentKind> {
         return Some(AgentKind::Codex);
     }
 
+    // The Homebrew cask's `agy` is a script that execs a binary named
+    // `antigravity`, so that is the pane's foreground command.
+    if stem == "antigravity" {
+        return Some(AgentKind::Antigravity);
+    }
+
     AgentKind::from_str(stem)
 }
 
@@ -293,6 +299,11 @@ mod tests {
     fn absolute_path_is_normalized() {
         assert_eq!(classify("/usr/local/bin/claude", ""), Some("claude".into()));
         assert_eq!(classify("/usr/bin/agy", ""), Some("agy".into()));
+        assert_eq!(classify("antigravity", ""), Some("agy".into()));
+        assert_eq!(
+            classify("/opt/homebrew/Caskroom/antigravity-cli/1.5.25/antigravity", ""),
+            Some("agy".into())
+        );
         assert_eq!(classify("/opt/codex-aarch64-a", ""), Some("codex".into()));
     }
 
