@@ -1234,38 +1234,62 @@ impl StateStore {
     /// Move the container markers of the worktree `old_worktree` from
     /// `<old_handle>` to `<new_handle>`, now that it is at `new_worktree`.
     ///
-    /// No-op if the old directory doesn't exist. Returns an error if a marker
-    /// of the same name exists at the destination (would clobber state).
-    /// Moves one worktree's markers, not the directory, since worktrees
-    /// of different repositories share a handle.
+    /// No-op if the old directory doesn't exist. Returns an error if another
+    /// marker of the same name exists at the destination (would clobber
+    /// state). Moves one worktree's markers, not the directory, since
+    /// worktrees of different repositories share a handle.
+    ///
+    /// A marker that is at the destination already, as an earlier run wrote
+    /// it, counts as moved: what is left of it at the source is removed.
+    /// Returns the number of markers moved.
     pub fn migrate_container_handle(
         &self,
         old_handle: &str,
         new_handle: &str,
         old_worktree: &Path,
         new_worktree: &Path,
-    ) -> Result<()> {
+    ) -> Result<usize> {
         if old_handle == new_handle {
-            return Ok(());
+            return Ok(0);
         }
         let old = self.containers_dir().join(old_handle);
         let new = self.containers_dir().join(new_handle);
+        // The new path was free before the rename, so a marker that names it
+        // was written by this migration.
+        let arrived: Vec<(String, SandboxRuntime)> = self
+            .container_markers(new_handle)
+            .into_iter()
+            .filter(|(_, _, path)| {
+                path.as_deref()
+                    .is_some_and(|path| marker_belongs_to(Some(path), new_worktree))
+            })
+            .map(|(name, runtime, _)| (name, runtime))
+            .collect();
+        let mut moved = 0;
         for (name, runtime, path) in self.container_markers(old_handle) {
             if !marker_belongs_to(path.as_deref(), old_worktree) {
                 continue;
             }
-            if new.join(&name).exists() {
-                return Err(anyhow::anyhow!(
-                    "Container marker already exists: {}",
-                    new.join(&name).display()
-                ));
+            if !arrived.contains(&(name.clone(), runtime)) {
+                if new.join(&name).exists() {
+                    return Err(anyhow::anyhow!(
+                        "Container marker already exists: {}",
+                        new.join(&name).display()
+                    ));
+                }
+                self.register_container(new_handle, &name, &runtime, new_worktree)
+                    .context("Failed to move container marker")?;
             }
-            self.register_container(new_handle, &name, &runtime, new_worktree)
-                .context("Failed to move container marker")?;
-            let _ = fs::remove_file(old.join(&name));
+            fs::remove_file(old.join(&name)).with_context(|| {
+                format!(
+                    "Failed to remove container marker {}",
+                    old.join(&name).display()
+                )
+            })?;
+            moved += 1;
         }
         let _ = fs::remove_dir(&old);
-        Ok(())
+        Ok(moved)
     }
 
     /// Migrate all agent state files whose `workdir` is `old_root` or a
@@ -2546,13 +2570,40 @@ mod tests {
         store
             .register_container("old", "c1", &docker, Path::new("/a"))
             .unwrap();
+        // Of another worktree that has the handle.
         store
-            .register_container("new", "c1", &docker, Path::new("/b"))
+            .register_container("new", "c1", &docker, Path::new("/elsewhere"))
             .unwrap();
         assert!(
             store
                 .migrate_container_handle("old", "new", Path::new("/a"), Path::new("/b"))
                 .is_err()
+        );
+    }
+
+    /// A run that wrote the marker at the destination and did not get to
+    /// remove the source must not block the next one.
+    #[test]
+    fn migrating_again_after_a_half_done_move_finishes_it() {
+        let (store, dir) = test_store();
+        let docker = SandboxRuntime::Docker;
+        let (old, new) = (
+            Path::new("/r/app__worktrees/a"),
+            Path::new("/r/app__worktrees/b"),
+        );
+        store.register_container("a", "c1", &docker, old).unwrap();
+        store.register_container("b", "c1", &docker, new).unwrap();
+
+        assert_eq!(
+            store.migrate_container_handle("a", "b", old, new).unwrap(),
+            1
+        );
+
+        assert!(!dir.path().join("containers/a").exists());
+        assert_eq!(store.list_containers_of("b", new).len(), 1);
+        assert_eq!(
+            store.migrate_container_handle("a", "b", old, new).unwrap(),
+            0
         );
     }
 
