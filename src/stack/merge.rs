@@ -41,6 +41,7 @@ enum Outcome {
 }
 
 pub fn run(record: &StackRecord, named: &StackMemberRecord, request: &Request) -> Result<()> {
+    record.ensure_settled()?;
     let members = if request.only {
         vec![named.clone()]
     } else {

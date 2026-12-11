@@ -41,8 +41,14 @@ fn lookup(worktree: &Path, warn: bool) -> Result<Option<(StackRecord, StackMembe
     {
         return Ok(None);
     }
-    let Some(record) = StackRecord::of_worktree(&handle_of(worktree)?, worktree, warn)? else {
-        return Ok(None);
+    let record = match StackRecord::of_worktree(&handle_of(worktree)?, worktree, warn)? {
+        Some(record) => record,
+        // An unfinished rename may have left the metadata under the handle
+        // the directory does not have.
+        None => match StackRecord::renaming(worktree)? {
+            Some(record) => record,
+            None => return Ok(None),
+        },
     };
     let named = record
         .live_members()

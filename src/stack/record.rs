@@ -9,6 +9,7 @@ use std::path::{Path, PathBuf};
 use anyhow::{Context, Result};
 use serde::{Deserialize, Serialize};
 
+use super::journal::PendingRename;
 use crate::git;
 
 pub(super) const META_KEY: &str = "stack";
@@ -26,6 +27,11 @@ pub struct StackMemberRecord {
     pub worktree: PathBuf,
     /// Directory of the member's project inside the worktree.
     pub dir: PathBuf,
+    /// What the member's handle and branch add to the main worktree's (the
+    /// `suffix` of its config). `None` for the main worktree, and in a record
+    /// written before it was kept.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub suffix: Option<String>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -38,6 +44,9 @@ pub struct StackRecord {
     pub feature: String,
     /// The main worktree first, then the members in the order of the config.
     pub members: Vec<StackMemberRecord>,
+    /// A rename that is not finished: `workmux rename` goes on from it.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub rename: Option<PendingRename>,
 }
 
 /// A record as stored. One written before the main member was named after
@@ -50,6 +59,8 @@ struct StoredStackRecord {
     project: String,
     feature: String,
     members: Vec<StackMemberRecord>,
+    #[serde(default)]
+    rename: Option<PendingRename>,
 }
 
 impl From<StoredStackRecord> for StackRecord {
@@ -71,6 +82,7 @@ impl From<StoredStackRecord> for StackRecord {
             project: stored.project,
             feature: stored.feature,
             members,
+            rename: stored.rename,
         }
     }
 }
@@ -90,6 +102,7 @@ impl StackRecord {
             project,
             feature,
             members,
+            rename: None,
         })
     }
 
@@ -113,18 +126,37 @@ impl StackRecord {
 
     /// The members whose worktrees are still there and still in this stack.
     pub fn live_members(&self) -> impl Iterator<Item = &StackMemberRecord> {
-        self.members.iter().filter(|member| {
-            member.worktree.exists()
-                && git::get_worktree_meta_in(&member.handle, META_KEY, Some(&member.worktree))
-                    .as_deref()
-                    == Some(self.id.as_str())
-        })
+        self.members
+            .iter()
+            .filter(|member| member.worktree.exists() && self.owns(member))
+    }
+
+    /// Whether the worktree's metadata names this stack. An unfinished rename
+    /// may have left it under the member's other handle.
+    fn owns(&self, member: &StackMemberRecord) -> bool {
+        let points_here = |handle: &str| {
+            git::get_worktree_meta_in(handle, META_KEY, Some(&member.worktree)).as_deref()
+                == Some(self.id.as_str())
+        };
+        points_here(&member.handle)
+            || self.pending(member).is_some_and(|entry| {
+                points_here(&entry.old.handle) || points_here(&entry.new.handle)
+            })
     }
 
     /// Whether all the worktrees are gone. One on a disk that is not mounted
     /// is not.
     fn is_over(&self) -> bool {
-        self.live_members().next().is_none()
+        // A rename under way may have a worktree where the record does not
+        // look for it yet.
+        let renaming = self.rename.as_ref().is_some_and(|pending| {
+            pending
+                .members
+                .iter()
+                .any(|entry| entry.present().is_some())
+        });
+        !renaming
+            && self.live_members().next().is_none()
             && self
                 .members
                 .iter()
@@ -177,7 +209,13 @@ impl StackRecord {
         };
         Ok(entries
             .flatten()
-            .filter_map(|entry| serde_json::from_slice(&std::fs::read(entry.path()).ok()?).ok())
+            .filter_map(|entry| {
+                serde_json::from_slice::<Self>(&std::fs::read(entry.path()).ok()?).ok()
+            })
+            .map(|mut record| {
+                record.settle();
+                record
+            })
             .collect())
     }
 
@@ -190,9 +228,10 @@ impl StackRecord {
                 return Err(error).with_context(|| format!("Failed to read '{}'", path.display()));
             }
         };
-        serde_json::from_slice(&json)
-            .with_context(|| format!("Failed to parse '{}'", path.display()))
-            .map(Some)
+        let mut record: Self = serde_json::from_slice(&json)
+            .with_context(|| format!("Failed to parse '{}'", path.display()))?;
+        record.settle();
+        Ok(Some(record))
     }
 }
 
@@ -260,14 +299,68 @@ mod tests {
             branch: "feat/x".to_string(),
             worktree: PathBuf::from("/w/a"),
             dir: PathBuf::from("/w/a"),
+            suffix: (!main).then(|| "-api".to_string()),
         };
         let record = StackRecord {
             id: "feat-x-1".to_string(),
             project: "cms".to_string(),
             feature: "feat/x".to_string(),
             members: vec![member("cms", true), member("main-api", false)],
+            rename: None,
+        };
+        let json = serde_json::to_string(&record).unwrap();
+        assert!(!json.contains("rename"), "no rename, no key: {json}");
+        assert_eq!(serde_json::from_str::<StackRecord>(&json).unwrap(), record);
+    }
+
+    /// The record is read through `StoredStackRecord`, which must not drop
+    /// the unfinished rename.
+    #[test]
+    fn an_unfinished_rename_survives_the_file() {
+        use crate::stack::journal::{PendingMember, PendingNames, PendingRename};
+
+        let names = |handle: &str| PendingNames {
+            handle: handle.to_string(),
+            worktree: PathBuf::from("/w").join(handle),
+            dir: PathBuf::from("/w").join(handle).join("packages/cms"),
+            branch: Some("feat/x".to_string()),
+            target: handle.to_string(),
+        };
+        let record = StackRecord {
+            id: "feat-x-1".to_string(),
+            project: "cms".to_string(),
+            feature: "feat/x".to_string(),
+            members: vec![StackMemberRecord {
+                name: "cms".to_string(),
+                main: true,
+                handle: "feat-x".to_string(),
+                branch: "feat/x".to_string(),
+                worktree: PathBuf::from("/w/feat-x"),
+                dir: PathBuf::from("/w/feat-x/packages/cms"),
+                suffix: None,
+            }],
+            rename: Some(PendingRename {
+                new_name: "feat-y".to_string(),
+                rename_branch: true,
+                members: vec![PendingMember {
+                    name: "cms".to_string(),
+                    old: names("feat-x"),
+                    new: names("feat-y"),
+                    hooks_done: true,
+                }],
+            }),
         };
         let json = serde_json::to_string(&record).unwrap();
         assert_eq!(serde_json::from_str::<StackRecord>(&json).unwrap(), record);
+    }
+
+    #[test]
+    fn a_record_without_suffixes_or_a_rename_is_read() {
+        let json = r#"{"id":"feat-x-1","project":"cms","feature":"feat-x","members":[
+            {"name":"cms","main":true,"handle":"feat-x","branch":"feat-x","worktree":"/w/a","dir":"/w/a"}
+        ]}"#;
+        let record: StackRecord = serde_json::from_str(json).unwrap();
+        assert_eq!(record.rename, None);
+        assert_eq!(record.members[0].suffix, None);
     }
 }

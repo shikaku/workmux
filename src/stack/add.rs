@@ -51,6 +51,8 @@ struct PlannedMember {
     branch: String,
     branch_exists: bool,
     handle: String,
+    /// What the member adds to the main worktree's branch and handle.
+    suffix: String,
     base: Option<String>,
     prompt: Option<Prompt>,
 }
@@ -283,6 +285,7 @@ impl ProvisionedStack {
             branch: branch.to_string(),
             dir: project_dir(&worktree, &main.config_rel_dir),
             worktree,
+            suffix: None,
         }];
         records.extend(self.members.iter().map(|(_, record)| record.clone()));
         let record = StackRecord::new(self.project, branch.to_string(), &handle, records)?;
@@ -458,6 +461,7 @@ fn plan_member(
         context,
         branch,
         handle,
+        suffix: member.suffix().to_string(),
         prompt: None,
     })
 }
@@ -560,6 +564,7 @@ fn provision_member(member: &PlannedMember, options: &SetupOptions) -> Result<St
         branch: result.branch_name,
         worktree: result.worktree_path,
         dir: result.working_directory,
+        suffix: Some(member.suffix.clone()),
     })
 }
 
