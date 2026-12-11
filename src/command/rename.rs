@@ -14,7 +14,12 @@ pub fn run(names: Vec<String>, rename_branch: bool, dry_run: bool, json: bool) -
     let original_cwd = std::env::current_dir().ok();
 
     let (old_name, new_name) = match names.as_slice() {
-        [new] => (current_worktree()?, new.clone()),
+        [new] => {
+            let current = current_worktree()?;
+            // Run again in the worktree it moved, it is the rename left there.
+            let old = workflow::renamed_from(&current, new).unwrap_or(current);
+            (old, new.clone())
+        }
         [old, new] => (old.clone(), new.clone()),
         _ => return Err(anyhow!("Expected 1 or 2 positional arguments")),
     };
@@ -112,7 +117,12 @@ fn current_worktree() -> Result<String> {
 }
 
 pub(crate) fn print_plan(plan: &RenamePlan) {
-    if plan.resumed {
+    if plan.resumed && plan.old.handle == plan.new.handle {
+        println!(
+            "Would finish renaming the branch of '{}' (it is renamed already)",
+            plan.new.handle
+        );
+    } else if plan.resumed {
         println!(
             "Would finish renaming '{}' -> '{}' (the directory has moved already)",
             plan.old.handle, plan.new.handle
@@ -168,7 +178,12 @@ pub(crate) fn print_plan(plan: &RenamePlan) {
 fn print_report(report: &RenameReport) {
     let plan = &report.plan;
     let steps = &report.steps;
-    if plan.resumed {
+    if plan.resumed && plan.old.handle == plan.new.handle {
+        println!(
+            "Finishing the rename of the branch of '{}'",
+            plan.new.handle
+        );
+    } else if plan.resumed {
         println!(
             "Finishing the rename of '{}' -> '{}'",
             plan.old.handle, plan.new.handle

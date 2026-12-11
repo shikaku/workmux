@@ -81,10 +81,15 @@ pub fn local_branch_exists_in(branch_name: &str, workdir: Option<&Path>) -> Resu
     cmd.run_as_check()
 }
 
-/// Why a new local branch cannot be called `name`, if it cannot: the name is
+/// Why a local branch cannot be called `name`, if it cannot: the name is
 /// invalid, taken, or collides with a branch in its namespace (`a` blocks
-/// `a/b`, and `a/b` blocks `a`).
-pub fn branch_name_conflict_in(name: &str, workdir: Option<&Path>) -> Result<Option<String>> {
+/// `a/b`, and `a/b` blocks `a`). `renamed` is the branch that is to get the
+/// name: git takes it out of the way itself, so it blocks nothing.
+pub fn branch_name_conflict_in(
+    name: &str,
+    renamed: Option<&str>,
+    workdir: Option<&Path>,
+) -> Result<Option<String>> {
     let git = || match workdir {
         Some(path) => Cmd::new("git").workdir(path),
         None => Cmd::new("git"),
@@ -100,7 +105,7 @@ pub fn branch_name_conflict_in(name: &str, workdir: Option<&Path>) -> Result<Opt
     }
     for (index, _) in name.match_indices('/') {
         let parent = &name[..index];
-        if local_branch_exists_in(parent, workdir)? {
+        if Some(parent) != renamed && local_branch_exists_in(parent, workdir)? {
             return Ok(Some(format!(
                 "branch '{parent}' exists, so '{name}' cannot be created"
             )));
@@ -111,7 +116,10 @@ pub fn branch_name_conflict_in(name: &str, workdir: Option<&Path>) -> Result<Opt
     let nested = git()
         .args(&["for-each-ref", "--format=%(refname:short)", &pattern])
         .run_and_capture_stdout()?;
-    if let Some(nested) = nested.lines().find(|line| *line != name) {
+    if let Some(nested) = nested
+        .lines()
+        .find(|line| *line != name && Some(*line) != renamed)
+    {
         return Ok(Some(format!(
             "branch '{nested}' exists, so '{name}' cannot be created"
         )));

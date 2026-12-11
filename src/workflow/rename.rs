@@ -236,39 +236,67 @@ pub fn plan(
     };
     let by_branch = |branch: &str| worktrees.iter().find(|(_, other)| other == branch);
 
-    let (current_path, current_branch, old_handle, resumed) = if let Some((path, branch)) =
-        by_handle(user_target)
-    {
-        (path.clone(), branch.clone(), user_target.to_string(), false)
-    } else if let Some((path, branch)) = by_handle(&new_handle).filter(|(path, _)| {
-        git::get_worktree_meta_in(&new_handle, RENAMED_FROM, None).as_deref() == Some(user_target)
-            && !path.with_file_name(user_target).exists()
-    }) {
-        (path.clone(), branch.clone(), user_target.to_string(), true)
-    } else if let Some((path, branch)) = by_branch(user_target) {
-        let handle = path
-            .file_name()
-            .and_then(|name| name.to_str())
-            .ok_or_else(|| {
-                anyhow!(
-                    "Could not derive handle from worktree path: {}",
-                    path.display()
-                )
-            })?
-            .to_string();
-        (path.clone(), branch.clone(), handle, false)
-    } else {
-        bail!(
-            "Worktree '{}' not found. Use 'workmux list' to see available worktrees.",
-            user_target
-        );
+    let marked = |key: &str| git::get_worktree_meta_in(&new_handle, key, None);
+    // The worktree that has the new name and was renamed from what the user
+    // typed, its handle or its branch. Not when that is the branch of another
+    // worktree now: the mark stays after a rename is finished, and a worktree
+    // that has the name is the one meant.
+    let left_unfinished = || {
+        let (path, branch) = by_handle(&new_handle)?;
+        let from = marked(RENAMED_FROM)?;
+        let typed =
+            from == user_target || marked(RENAMED_FROM_BRANCH).as_deref() == Some(user_target);
+        let another = by_branch(user_target).is_some_and(|(other, _)| other != path);
+        let gone = from == new_handle || !path.with_file_name(&from).exists();
+        (typed && !another && gone).then(|| (path.clone(), branch.clone(), from))
     };
+
+    let (current_path, current_branch, old_handle, mut resumed) =
+        if let Some((path, branch)) = by_handle(user_target) {
+            (path.clone(), branch.clone(), user_target.to_string(), false)
+        } else if let Some((path, branch, from)) = left_unfinished() {
+            (path, branch, from, true)
+        } else if let Some((path, branch)) = by_branch(user_target) {
+            let handle = path
+                .file_name()
+                .and_then(|name| name.to_str())
+                .ok_or_else(|| {
+                    anyhow!(
+                        "Could not derive handle from worktree path: {}",
+                        path.display()
+                    )
+                })?
+                .to_string();
+            (path.clone(), branch.clone(), handle, false)
+        } else {
+            bail!(
+                "Worktree '{}' not found. Use 'workmux list' to see available worktrees.",
+                user_target
+            );
+        };
 
     if current_path == context.main_worktree_root {
         bail!("Cannot rename the main worktree");
     }
 
     let branch = (current_branch != "(detached)").then_some(current_branch);
+    let branch_rename = match &branch {
+        Some(branch) if rename_branch && branch != &new_handle => {
+            Some((branch.clone(), new_handle.clone()))
+        }
+        _ => None,
+    };
+    let detached_branch = rename_branch && branch.is_none();
+    // A rename of the branch alone moves nothing. Its mark names the handle
+    // the worktree has: the branch is renamed, the steps after it may be left.
+    if old_handle == new_handle
+        && rename_branch
+        && branch_rename.is_none()
+        && !detached_branch
+        && marked(RENAMED_FROM).as_deref() == Some(new_handle.as_str())
+    {
+        resumed = true;
+    }
     let (old_path, new_path) = if resumed {
         (
             current_path.with_file_name(&old_handle),
@@ -281,23 +309,18 @@ pub fn plan(
         )
     };
     let moves = !resumed && old_handle != new_handle;
-    let branch_rename = match &branch {
-        Some(branch) if rename_branch && branch != &new_handle => {
-            Some((branch.clone(), new_handle.clone()))
-        }
-        _ => None,
-    };
-    let detached_branch = rename_branch && branch.is_none();
     if !resumed && !moves && branch_rename.is_none() && !detached_branch {
         bail!(
             "Nothing to rename: new name '{}' matches current handle",
             new_handle
         );
     }
+    // An earlier run stopped between the metadata and the directory.
+    let meta_ahead = moves && metadata_went_ahead(&old_handle, &new_handle, None);
 
-    // A finished rename knows the branch from before it.
-    let branch_before = resumed
-        .then(|| git::get_worktree_meta_in(&new_handle, RENAMED_FROM_BRANCH, None))
+    // A rename that was started knows the branch from before it.
+    let branch_before = (resumed || meta_ahead)
+        .then(|| marked(RENAMED_FROM_BRANCH))
         .flatten()
         .or_else(|| {
             branch_rename
@@ -311,7 +334,12 @@ pub fn plan(
         branch.clone()
     };
     let subject = Subject {
-        meta_handle: if resumed { &new_handle } else { &old_handle }.clone(),
+        meta_handle: if resumed || meta_ahead {
+            &new_handle
+        } else {
+            &old_handle
+        }
+        .clone(),
         old: Names {
             handle: old_handle,
             path: old_path,
@@ -398,8 +426,9 @@ pub(crate) fn build(subject: Subject, context: &WorkflowContext) -> Result<Renam
                 path.display()
             ));
         }
-        let own = subject.own_stack.is_some()
-            && git::get_worktree_meta_in(&new.handle, "stack", workdir) == subject.own_stack;
+        let own = (subject.own_stack.is_some()
+            && git::get_worktree_meta_in(&new.handle, "stack", workdir) == subject.own_stack)
+            || (subject.marks_origin && metadata_went_ahead(&old.handle, &new.handle, workdir));
         if !own && git::worktree_meta_present_in(&new.handle, workdir) {
             problems.push(format!(
                 "git config already holds workmux metadata for '{0}' \
@@ -408,8 +437,8 @@ pub(crate) fn build(subject: Subject, context: &WorkflowContext) -> Result<Renam
             ));
         }
     }
-    if let Some((_, new_branch)) = &subject.branch
-        && let Some(reason) = git::branch_name_conflict_in(new_branch, workdir)?
+    if let Some((old_branch, new_branch)) = &subject.branch
+        && let Some(reason) = git::branch_name_conflict_in(new_branch, Some(old_branch), workdir)?
     {
         problems.push(reason);
     }
@@ -442,6 +471,24 @@ pub(crate) fn build(subject: Subject, context: &WorkflowContext) -> Result<Renam
         problems,
         inner,
     })
+}
+
+/// A rename of `old` to `new` moved the metadata and stopped before the
+/// directory: nothing is under the old handle, and what is under the new one
+/// says it came from there.
+fn metadata_went_ahead(old: &str, new: &str, workdir: Option<&Path>) -> bool {
+    git::get_worktree_meta_in(new, RENAMED_FROM, workdir).as_deref() == Some(old)
+        && !git::worktree_meta_present_in(old, workdir)
+}
+
+/// What the worktree `handle` was called before its last rename, when
+/// `new_name` is the name it has now. With one argument the rename names the
+/// worktree it is run in, which has the new name once it has moved.
+pub fn renamed_from(handle: &str, new_name: &str) -> Option<String> {
+    let new_handle = naming::derive_target_name(new_name).ok()?;
+    (new_handle == handle)
+        .then(|| git::get_worktree_meta_in(handle, RENAMED_FROM, None))
+        .flatten()
 }
 
 /// Find the tmux target of the worktree and what it is to be called.
@@ -766,8 +813,22 @@ pub fn apply(
 
     adopt(&plan, context)?;
 
+    // Nothing moves that could carry the mark, and the steps after the
+    // branch may still fail.
+    let branch_alone = plan.inner.marks_origin
+        && !plan.inner.moved
+        && plan.old.handle == plan.new.handle
+        && plan.inner.branch.is_some();
+    if branch_alone {
+        mark_origin(&plan)?;
+    }
+    let branch = rename_branch(&plan).inspect_err(|_| {
+        if branch_alone {
+            let _ = unmark_origin(&plan);
+        }
+    })?;
     let mut steps = Steps {
-        branch: rename_branch(&plan)?,
+        branch,
         ..Steps::default()
     };
 
@@ -872,16 +933,10 @@ pub(crate) fn settle_metadata(plan: &RenamePlan) -> Step {
 pub(crate) fn move_worktree(plan: &RenamePlan) -> Result<(), (anyhow::Error, bool)> {
     let workdir = Some(plan.inner.repo.as_path());
     let (old, new) = (&plan.old.handle, &plan.new.handle);
-    let mark = || -> Result<()> {
-        if !plan.inner.marks_origin {
-            return Ok(());
-        }
+    let mark = || match plan.inner.marks_origin {
         // Set before the metadata moves, so that it moves with it.
-        git::set_worktree_meta_in(old, RENAMED_FROM, old, workdir)?;
-        match &plan.old.branch {
-            Some(branch) => git::set_worktree_meta_in(old, RENAMED_FROM_BRANCH, branch, workdir),
-            None => git::unset_worktree_meta_in(old, RENAMED_FROM_BRANCH, workdir),
-        }
+        true => mark_origin(plan),
+        false => Ok(()),
     };
     let moved = mark()
         .and_then(|()| git::migrate_worktree_meta_in(old, new, workdir))
@@ -907,14 +962,30 @@ pub(crate) fn move_worktree(plan: &RenamePlan) -> Result<(), (anyhow::Error, boo
     }
 }
 
+/// Write under the old handle what the worktree is called before the rename.
+fn mark_origin(plan: &RenamePlan) -> Result<()> {
+    let workdir = Some(plan.inner.repo.as_path());
+    let old = &plan.old.handle;
+    git::set_worktree_meta_in(old, RENAMED_FROM, old, workdir)?;
+    match &plan.old.branch {
+        Some(branch) => git::set_worktree_meta_in(old, RENAMED_FROM_BRANCH, branch, workdir),
+        None => git::unset_worktree_meta_in(old, RENAMED_FROM_BRANCH, workdir),
+    }
+}
+
+fn unmark_origin(plan: &RenamePlan) -> Result<()> {
+    let workdir = Some(plan.inner.repo.as_path());
+    let old = &plan.old.handle;
+    git::unset_worktree_meta_in(old, RENAMED_FROM, workdir)?;
+    git::unset_worktree_meta_in(old, RENAMED_FROM_BRANCH, workdir)
+}
+
 /// Copy back whatever part of the metadata was copied over.
 fn restore_metadata(plan: &RenamePlan) -> Result<()> {
     let workdir = Some(plan.inner.repo.as_path());
-    let old = &plan.old.handle;
-    git::migrate_worktree_meta_in(&plan.new.handle, old, workdir)?;
+    git::migrate_worktree_meta_in(&plan.new.handle, &plan.old.handle, workdir)?;
     if plan.inner.marks_origin {
-        git::unset_worktree_meta_in(old, RENAMED_FROM, workdir)?;
-        git::unset_worktree_meta_in(old, RENAMED_FROM_BRANCH, workdir)?;
+        unmark_origin(plan)?;
     }
     Ok(())
 }
