@@ -1,12 +1,13 @@
 use anyhow::{Context, Result, anyhow, bail};
 
+use crate::agent_error::{AgentError, AgentErrorKind};
 use crate::config;
 use crate::git;
 use crate::multiplexer::{create_backend, detect_backend};
 use crate::workflow::WorkflowContext;
-use crate::workflow::rename::{self as workflow, RenameReport, Step};
+use crate::workflow::rename::{self as workflow, MuxPlan, RenamePlan, RenameReport, Step};
 
-pub fn run(names: Vec<String>, rename_branch: bool) -> Result<()> {
+pub fn run(names: Vec<String>, rename_branch: bool, dry_run: bool, json: bool) -> Result<()> {
     // Capture the caller's CWD before any chdir operations, so we can warn
     // accurately at the end if it's rooted inside the worktree being moved.
     let original_cwd = std::env::current_dir().ok();
@@ -22,8 +23,28 @@ pub fn run(names: Vec<String>, rename_branch: bool) -> Result<()> {
     let context = WorkflowContext::new(config, mux, None)?;
 
     let plan = workflow::plan(&old_name, &new_name, rename_branch, &context)?;
+    if dry_run {
+        if json {
+            println!("{}", serde_json::to_string_pretty(&plan)?);
+        } else {
+            print_plan(&plan);
+        }
+        if !plan.problems.is_empty() {
+            bail!(
+                "Cannot rename '{}':\n  {}",
+                plan.old.handle,
+                plan.problems.join("\n  ")
+            );
+        }
+        return Ok(());
+    }
+
     let report = workflow::apply(plan, &context)?;
-    print_report(&report);
+    if json {
+        println!("{}", serde_json::to_string_pretty(&report)?);
+    } else {
+        print_report(&report);
+    }
 
     // Warn if the caller's shell is still rooted inside the old (now moved) path.
     if report.steps.worktree == Step::Done
@@ -40,12 +61,19 @@ pub fn run(names: Vec<String>, rename_branch: bool) -> Result<()> {
     let failures = report.failures();
     if !failures.is_empty() {
         let steps: Vec<&str> = failures.iter().map(|(step, _)| *step).collect();
-        bail!(
-            "'{}' was renamed to '{}' only in part (failed: {})",
-            report.plan.old.handle,
-            report.plan.new.handle,
-            steps.join(", "),
-        );
+        let branch = if rename_branch { " --branch" } else { "" };
+        return Err(AgentError::error(
+            AgentErrorKind::RenameIncomplete,
+            format!(
+                "'{}' was renamed to '{}' only in part (failed: {}). Run \
+                 'workmux rename {} {}{branch}' again to finish.",
+                report.plan.old.handle,
+                report.plan.new.handle,
+                steps.join(", "),
+                report.plan.old.handle,
+                report.plan.new.handle,
+            ),
+        ));
     }
     Ok(())
 }
@@ -60,10 +88,70 @@ fn current_worktree() -> Result<String> {
         .ok_or_else(|| anyhow!("Could not derive handle from {}", root.display()))
 }
 
+fn print_plan(plan: &RenamePlan) {
+    if plan.resumed {
+        println!(
+            "Would finish renaming '{}' -> '{}' (the directory has moved already)",
+            plan.old.handle, plan.new.handle
+        );
+    } else {
+        println!(
+            "Would rename worktree '{}' -> '{}'",
+            plan.old.handle, plan.new.handle
+        );
+    }
+    println!(
+        "  path:   {} -> {}",
+        plan.old.path.display(),
+        plan.new.path.display()
+    );
+    match (&plan.old.branch, &plan.new.branch) {
+        (Some(old), Some(new)) if old != new => println!("  branch: {old} -> {new}"),
+        (Some(branch), _) => println!("  branch: {branch} (kept)"),
+        (None, _) => println!("  branch: (detached HEAD)"),
+    }
+    match &plan.mux {
+        None => {}
+        Some(MuxPlan::Session {
+            name,
+            new_name,
+            exists,
+        }) => {
+            let open = if *exists { "" } else { " (not open)" };
+            println!("  tmux session: {name} -> {new_name}{open}");
+        }
+        Some(MuxPlan::Window { windows }) => {
+            if windows.is_empty() {
+                println!("  tmux windows: none open");
+            }
+            for window in windows {
+                let id = window.id.as_deref().unwrap_or("?");
+                if window.name == window.new_name {
+                    println!("  tmux window {id}: {} (kept)", window.name);
+                } else {
+                    println!("  tmux window {id}: {} -> {}", window.name, window.new_name);
+                }
+            }
+        }
+    }
+    if !plan.problems.is_empty() {
+        println!("Problems:");
+        for problem in &plan.problems {
+            println!("  - {problem}");
+        }
+    }
+}
+
 fn print_report(report: &RenameReport) {
     let plan = &report.plan;
     let steps = &report.steps;
-    if steps.worktree == Step::Done {
+    if plan.resumed {
+        println!(
+            "Finishing the rename of '{}' -> '{}'",
+            plan.old.handle, plan.new.handle
+        );
+    }
+    if steps.worktree == Step::Done && !plan.resumed {
         println!(
             "✓ Renamed worktree '{}' -> '{}'",
             plan.old.handle, plan.new.handle
@@ -89,6 +177,15 @@ fn print_report(report: &RenameReport) {
             "files"
         };
         println!("✓ Updated {} agent state {}", report.agents_migrated, noun);
+    }
+    let steps_done = [
+        &steps.branch,
+        &steps.worktree,
+        &steps.mux,
+        &steps.agent_state,
+    ];
+    if plan.resumed && !steps_done.contains(&&Step::Done) && report.failures().is_empty() {
+        println!("Nothing left to do");
     }
     for (step, error) in report.failures() {
         eprintln!("✗ {step}: {error}");

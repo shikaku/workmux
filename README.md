@@ -1455,6 +1455,10 @@ workmux metadata. Optionally also renames the underlying git branch.
 
 - `--branch`, `-b`: Also rename the underlying git branch to match `<new-name>`.
   Fails if the worktree is on a detached HEAD.
+- `--dry-run`: Show what would be renamed and what is in the way, without
+  changing anything.
+- `--json`: Print the names, the tmux targets and the outcome of each step as
+  JSON.
 
 #### Examples
 
@@ -1472,7 +1476,9 @@ workmux rename feature-old feature-new --branch
 Rename is non-destructive: uncommitted changes and untracked files are
 preserved. The main worktree cannot be renamed. Collisions (existing target
 path, existing tmux target, or existing branch) are rejected before any changes
-are made.
+are made. If a step after the move fails (the tmux target, agent state), the
+command exits with code 10; running the same `workmux rename` again finishes
+the job.
 
 ---
 

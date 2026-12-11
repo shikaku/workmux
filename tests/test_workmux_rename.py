@@ -1,3 +1,4 @@
+import json
 import shlex
 import subprocess
 from pathlib import Path
@@ -272,7 +273,7 @@ def test_rename_migrates_worktree_metadata(
     assert probe.returncode != 0, "Old worktree metadata key should be removed"
 
 
-# --- Windows by token, checks before changes, branch before the move ---
+# --- Fixes: windows by token, branch before the move, finishing a rename ---
 
 
 def _require_tmux(env: MuxEnvironment) -> TmuxEnvironment:
@@ -428,6 +429,90 @@ def test_rename_takes_the_branch_back_when_the_move_fails(
         check=False,
     )
     assert probe.returncode != 0
+
+
+def test_rename_dry_run_reports_without_changing(
+    mux_server: MuxEnvironment, workmux_exe_path: Path, mux_repo_path: Path
+):
+    env = _require_tmux(mux_server)
+    write_workmux_config(mux_repo_path)
+    run_workmux_add(env, workmux_exe_path, mux_repo_path, "dr")
+
+    result = _rename(
+        env, workmux_exe_path, mux_repo_path, "dr 'feat/Dry Run' -b --dry-run --json"
+    )
+
+    plan = json.loads(result.stdout)
+    assert plan["old"]["handle"] == "dr"
+    assert plan["new"]["handle"] == "feat-dry-run"
+    assert plan["new"]["branch"] == "feat-dry-run"
+    assert plan["new"]["path"].endswith("/feat-dry-run")
+    assert plan["resumed"] is False
+    assert plan["problems"] == []
+    [window] = plan["mux"]["windows"]
+    assert window["name"] == get_window_name("dr")
+    assert window["new_name"] == get_window_name("feat-dry-run")
+    assert get_worktree_path(mux_repo_path, "dr").exists()
+    assert get_window_name("dr") in _windows(env).values()
+
+
+def test_rename_dry_run_lists_problems_and_fails(
+    mux_server: MuxEnvironment, workmux_exe_path: Path, mux_repo_path: Path
+):
+    env = mux_server
+    write_workmux_config(mux_repo_path)
+    run_workmux_add(env, workmux_exe_path, mux_repo_path, "pa")
+    run_workmux_add(env, workmux_exe_path, mux_repo_path, "pb")
+
+    result = _rename(
+        env,
+        workmux_exe_path,
+        mux_repo_path,
+        "pa pb --dry-run --json",
+        expect_fail=True,
+    )
+
+    assert result.exit_code == 1
+    assert any("already exists" in p for p in json.loads(result.stdout)["problems"])
+
+
+def test_rename_finishes_the_window_when_tmux_was_unreachable(
+    mux_server: MuxEnvironment, workmux_exe_path: Path, mux_repo_path: Path
+):
+    env = _require_tmux(mux_server)
+    write_workmux_config(mux_repo_path)
+    run_workmux_add(env, workmux_exe_path, mux_repo_path, "u1")
+
+    _rename(
+        env,
+        workmux_exe_path,
+        mux_repo_path,
+        "u1 u2",
+        pre_run_env={"TMUX": f"{env.tmp_path}/no-such-socket,1,0"},
+    )
+    assert get_window_name("u1") in _windows(env).values()
+
+    result = _rename(env, workmux_exe_path, mux_repo_path, "u1 u2")
+
+    assert "Finishing the rename" in result.stdout
+    names = set(_windows(env).values())
+    assert get_window_name("u2") in names
+    assert get_window_name("u1") not in names
+
+
+def test_rename_does_not_take_an_unrelated_worktree_for_a_finished_one(
+    mux_server: MuxEnvironment, workmux_exe_path: Path, mux_repo_path: Path
+):
+    """`rename gone existing`: `existing` was never called `gone`."""
+    env = mux_server
+    write_workmux_config(mux_repo_path)
+    run_workmux_add(env, workmux_exe_path, mux_repo_path, "existing")
+
+    result = _rename(
+        env, workmux_exe_path, mux_repo_path, "gone existing -b", expect_fail=True
+    )
+
+    assert "not found" in result.stderr
 
 
 def test_rename_refuses_a_window_name_taken_in_the_same_session_only(
