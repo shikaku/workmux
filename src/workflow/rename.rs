@@ -14,7 +14,7 @@
 //! steps are there to be run in the stack's own order.
 
 use std::collections::{HashMap, HashSet};
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 
 use anyhow::{Context, Result, anyhow, bail};
 use regex::Regex;
@@ -538,12 +538,16 @@ fn discover_mux(
         }
         owned.into_iter().map(|window| window.target).collect()
     } else {
-        // Backends that cannot mark windows know them by name only.
+        // Backends that cannot mark windows know them by name only. A
+        // name that is another worktree's (`wm-foo-2` of the worktree
+        // `foo-2`) is not a second window of this one.
         let old_pattern = duplicate_name_regex(&old_full);
         let new_pattern = duplicate_name_regex(&new_full);
+        let others = names_of_other_worktrees(context, &[old_handle, new_handle], workdir)?;
         window_names(context.mux.as_ref(), parent_session)?
             .into_iter()
             .filter(|name| old_pattern.is_match(name) || (resumed && new_pattern.is_match(name)))
+            .filter(|name| !others.contains(name))
             .map(|name| WindowTarget::new(name, inner.parent_session.clone()))
             .collect()
     };
@@ -564,6 +568,26 @@ fn discover_mux(
         })
         .collect();
     Ok(Some(MuxPlan::Window { windows }))
+}
+
+/// The names the windows of the repository's other worktrees are opened
+/// with: all but the main worktree and those called one of `own`.
+fn names_of_other_worktrees(
+    context: &WorkflowContext,
+    own: &[&String],
+    workdir: Option<&Path>,
+) -> Result<HashSet<String>> {
+    let main = canon_or_self(&context.main_worktree_root);
+    Ok(git::list_worktrees_in(workdir)?
+        .into_iter()
+        .filter(|(path, _)| canon_or_self(path) != main)
+        .filter_map(|(path, _)| Some(path.file_name()?.to_str()?.to_string()))
+        .filter(|handle| !own.contains(&handle))
+        .map(|handle| {
+            let target = git::get_worktree_target_window_in(&handle, workdir).unwrap_or(handle);
+            prefixed(&context.prefix, &target)
+        })
+        .collect())
 }
 
 fn window_names(mux: &dyn Multiplexer, parent_session: Option<&str>) -> Result<HashSet<String>> {

@@ -725,3 +725,86 @@ def test_rename_json_tells_why_it_was_refused(
     plan = json.loads(result.stdout)
     assert set(plan) == PLAN_KEYS
     assert any("already exists" in problem for problem in plan["problems"])
+
+
+def _wezterm(env: MuxEnvironment, *tabs: str) -> dict[str, str]:
+    """The environment of a run on the WezTerm backend, which knows a tab by
+    its title only and cannot rename one: a `wezterm` on PATH that lists
+    `tabs` and does nothing else."""
+    directory = env.tmp_path / "fake-wezterm"
+    directory.mkdir(exist_ok=True)
+    panes = [
+        {
+            "window_id": 0,
+            "tab_id": index,
+            "pane_id": index,
+            "workspace": "default",
+            "title": "zsh",
+            "tab_title": tab,
+            "cwd": "file://localhost/",
+            "tty_name": None,
+            "is_active": index == 0,
+            "is_zoomed": False,
+            "cursor_x": 0,
+            "cursor_y": 0,
+        }
+        for index, tab in enumerate(tabs)
+    ]
+    listing = directory / "panes.json"
+    listing.write_text(json.dumps(panes))
+    shim = directory / "wezterm"
+    shim.write_text(
+        f"""#!/bin/sh
+if [ "$*" = "cli list --format json" ]; then cat {shlex.quote(str(listing))}; fi
+"""
+    )
+    shim.chmod(0o755)
+    return {
+        "PATH": f"{directory}:{env.env['PATH']}",
+        "WORKMUX_BACKEND": "wezterm",
+    }
+
+
+def test_rename_by_name_leaves_the_tab_of_a_similarly_named_worktree(
+    mux_server: MuxEnvironment, workmux_exe_path: Path, mux_repo_path: Path
+):
+    """Where tabs are known by name, `wm-nt-2` could be a second tab of `nt`.
+    It is the tab of the worktree `nt-2`, and is not in the way of `nt`."""
+    env = mux_server
+    write_workmux_config(mux_repo_path)
+    run_workmux_add(env, workmux_exe_path, mux_repo_path, "nt")
+    run_workmux_add(env, workmux_exe_path, mux_repo_path, "nt-2")
+    wezterm = _wezterm(env, get_window_name("nt-2"))
+
+    result = _rename(
+        env, workmux_exe_path, mux_repo_path, "nt nu --json", pre_run_env=wezterm
+    )
+
+    assert json.loads(result.stdout)["mux"] == {"mode": "window", "windows": []}
+    assert get_worktree_path(mux_repo_path, "nu").exists()
+    assert get_worktree_path(mux_repo_path, "nt-2").exists()
+
+
+def test_rename_by_name_refuses_an_open_tab_it_cannot_rename(
+    mux_server: MuxEnvironment, workmux_exe_path: Path, mux_repo_path: Path
+):
+    env = mux_server
+    write_workmux_config(mux_repo_path)
+    run_workmux_add(env, workmux_exe_path, mux_repo_path, "ot")
+    wezterm = _wezterm(env, get_window_name("ot"), f"{get_window_name('ot')}-2")
+
+    result = _rename(
+        env,
+        workmux_exe_path,
+        mux_repo_path,
+        "ot ou --json",
+        expect_fail=True,
+        pre_run_env=wezterm,
+    )
+
+    assert result.exit_code == 1
+    plan = json.loads(result.stdout)
+    names = sorted(window["name"] for window in plan["mux"]["windows"])
+    assert names == ["wm-ot", "wm-ot-2"]
+    assert any("cannot rename it: close it first" in p for p in plan["problems"])
+    assert get_worktree_path(mux_repo_path, "ot").exists()
