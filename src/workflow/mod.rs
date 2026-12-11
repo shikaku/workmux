@@ -13,7 +13,7 @@ mod open;
 pub mod pr;
 pub mod prompt_loader;
 mod remove;
-mod rename;
+pub mod rename;
 pub mod resurrect;
 mod setup;
 pub mod types;
@@ -30,7 +30,6 @@ pub use list::{list, list_in};
 pub use merge::{MergeConflict, merge};
 pub use open::open;
 pub use remove::{fallback_worktree_path, remove, remove_quiet};
-pub use rename::rename;
 pub use setup::{
     prompt_file_name, provision_environment, resolve_pane_configuration,
     validate_prompt_consumption, write_prompt_file,

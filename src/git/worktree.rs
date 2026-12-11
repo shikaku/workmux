@@ -153,6 +153,48 @@ pub fn migrate_worktree_meta(old_handle: &str, new_handle: &str) -> Result<()> {
     Ok(())
 }
 
+/// Whether git config holds any `workmux.worktree.<handle>.*` entry.
+pub fn worktree_meta_present(handle: &str) -> bool {
+    let section = format!("workmux.worktree.{handle}");
+    let pattern = format!(r"^{}\.", regex::escape(&section));
+    Cmd::new("git")
+        .args(&["config", "--local", "--get-regexp", &pattern])
+        .run_and_capture_stdout()
+        .is_ok_and(|output| !output.is_empty())
+}
+
+/// Why `git worktree move` would refuse to move the worktree at `path`, if it
+/// would: a lock, or submodules.
+pub fn worktree_move_blocker(path: &Path) -> Result<Option<String>> {
+    let output = Cmd::new("git")
+        .args(&["worktree", "list", "--porcelain"])
+        .run_and_capture_stdout()?;
+    for block in output.trim().split("\n\n") {
+        let mut lines = block.lines();
+        if lines.next().and_then(|line| line.strip_prefix("worktree ")) != path.to_str() {
+            continue;
+        }
+        if let Some(line) = lines.find(|line| *line == "locked" || line.starts_with("locked ")) {
+            let reason = line["locked".len()..].trim();
+            return Ok(Some(if reason.is_empty() {
+                "the worktree is locked".to_string()
+            } else {
+                format!("the worktree is locked: {reason}")
+            }));
+        }
+    }
+    let staged = Cmd::new("git")
+        .workdir(path)
+        .args(&["ls-files", "--stage"])
+        .run_and_capture_stdout()?;
+    if staged.lines().any(|line| line.starts_with("160000 ")) {
+        return Ok(Some(
+            "the worktree contains submodules, which git cannot move".to_string(),
+        ));
+    }
+    Ok(None)
+}
+
 /// Locate a linked-worktree registration for an exact registered path.
 pub fn linked_worktree_registration_in(
     worktree_path: &Path,

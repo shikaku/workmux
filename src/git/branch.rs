@@ -81,6 +81,43 @@ pub fn local_branch_exists_in(branch_name: &str, workdir: Option<&Path>) -> Resu
     cmd.run_as_check()
 }
 
+/// Why a new local branch cannot be called `name`, if it cannot: the name is
+/// invalid, taken, or collides with a branch in its namespace (`a` blocks
+/// `a/b`, and `a/b` blocks `a`).
+pub fn branch_name_conflict(name: &str) -> Result<Option<String>> {
+    if !Cmd::new("git")
+        .args(&["check-ref-format", "--branch", name])
+        .run_as_check()?
+    {
+        return Ok(Some(format!("'{name}' is not a valid branch name")));
+    }
+    if local_branch_exists(name)? {
+        return Ok(Some(format!("branch '{name}' already exists")));
+    }
+    for (index, _) in name.match_indices('/') {
+        let parent = &name[..index];
+        if local_branch_exists(parent)? {
+            return Ok(Some(format!(
+                "branch '{parent}' exists, so '{name}' cannot be created"
+            )));
+        }
+    }
+    // A pattern matches the ref itself and the refs under it.
+    let nested = Cmd::new("git")
+        .args(&[
+            "for-each-ref",
+            "--format=%(refname:short)",
+            &format!("refs/heads/{name}"),
+        ])
+        .run_and_capture_stdout()?;
+    if let Some(nested) = nested.lines().find(|line| *line != name) {
+        return Ok(Some(format!(
+            "branch '{nested}' exists, so '{name}' cannot be created"
+        )));
+    }
+    Ok(None)
+}
+
 /// Check if a branch exists in a specific workdir
 pub fn branch_exists_in(branch_name: &str, workdir: Option<&Path>) -> Result<bool> {
     let cmd = Cmd::new("git").args(&["rev-parse", "--verify", "--quiet", branch_name]);

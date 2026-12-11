@@ -1,9 +1,13 @@
+import shlex
 import subprocess
 from pathlib import Path
+
+import pytest
 
 from .conftest import (
     DEFAULT_WINDOW_PREFIX,
     MuxEnvironment,
+    TmuxEnvironment,
     get_window_name,
     get_worktree_path,
     run_workmux_add,
@@ -266,3 +270,181 @@ def test_rename_migrates_worktree_metadata(
         text=True,
     )
     assert probe.returncode != 0, "Old worktree metadata key should be removed"
+
+
+# --- Windows by token, checks before changes, branch before the move ---
+
+
+def _require_tmux(env: MuxEnvironment) -> TmuxEnvironment:
+    if isinstance(env, TmuxEnvironment):
+        return env
+    pytest.skip("windows are found by token on tmux only")
+
+
+def _windows(env: TmuxEnvironment) -> dict[str, str]:
+    """Window name by id, in every session."""
+    out = env.tmux(["list-windows", "-a", "-F", "#{window_id} #{window_name}"]).stdout
+    return dict(line.split(" ", 1) for line in out.splitlines() if line)
+
+
+def _rename(env, exe, repo, args: str, expect_fail: bool = False, **kwargs):
+    return run_workmux_command(
+        env, exe, repo, f"rename {args}", expect_fail=expect_fail, **kwargs
+    )
+
+
+def test_rename_leaves_the_window_of_a_similarly_named_worktree(
+    mux_server: MuxEnvironment, workmux_exe_path: Path, mux_repo_path: Path
+):
+    """Renaming `foo` keeps the window of worktree `foo-2`, `wm-foo-2`."""
+    env = _require_tmux(mux_server)
+    write_workmux_config(mux_repo_path)
+    run_workmux_add(env, workmux_exe_path, mux_repo_path, "foo")
+    run_workmux_add(env, workmux_exe_path, mux_repo_path, "foo-2")
+
+    _rename(env, workmux_exe_path, mux_repo_path, "foo bar")
+
+    names = set(_windows(env).values())
+    assert get_window_name("bar") in names
+    assert get_window_name("foo-2") in names
+    assert get_window_name("bar-2") not in names
+
+
+def test_rename_finds_a_window_in_another_session(
+    mux_server: MuxEnvironment, workmux_exe_path: Path, mux_repo_path: Path
+):
+    env = _require_tmux(mux_server)
+    write_workmux_config(mux_repo_path)
+    env.new_session("other")
+    run_workmux_command(
+        env, workmux_exe_path, mux_repo_path, "add baz -b --parent-session other"
+    )
+
+    _rename(env, workmux_exe_path, mux_repo_path, "baz qux")
+
+    assert get_window_name("qux") in env.list_windows_in_session("other")
+
+
+def test_rename_from_run_shell_with_several_sessions(
+    mux_server: MuxEnvironment, workmux_exe_path: Path, mux_repo_path: Path
+):
+    """A tmux key binding runs commands without TMUX_PANE, and tmux then takes
+    the newest session for the current one; the window must still be found."""
+    env = _require_tmux(mux_server)
+    write_workmux_config(mux_repo_path)
+    run_workmux_add(env, workmux_exe_path, mux_repo_path, "r1")
+    env.new_session("newest")
+
+    out = env.tmp_path / "run-shell.out"
+    script = env.tmp_path / "run-shell.sh"
+    script.write_text(
+        f"cd {shlex.quote(str(mux_repo_path))}\n"
+        f"{shlex.quote(str(workmux_exe_path))} rename r1 r2 > {shlex.quote(str(out))} 2>&1\n"
+        f"echo exit=$? >> {shlex.quote(str(out))}\n"
+    )
+    env.tmux(["run-shell", "-t", "test:", f"/bin/sh {shlex.quote(str(script))}"])
+
+    assert "exit=0" in out.read_text(), out.read_text()
+    names = set(_windows(env).values())
+    assert get_window_name("r2") in names
+    assert get_window_name("r1") not in names
+
+
+def test_rename_refuses_a_branch_whose_namespace_is_taken(
+    mux_server: MuxEnvironment, workmux_exe_path: Path, mux_repo_path: Path
+):
+    """`x/y` keeps a branch `x` from being created: refused before the move."""
+    env = mux_server
+    write_workmux_config(mux_repo_path)
+    run_workmux_add(env, workmux_exe_path, mux_repo_path, "d3")
+    _git(mux_repo_path, "branch", "x/y")
+
+    result = _rename(
+        env, workmux_exe_path, mux_repo_path, "d3 x --branch", expect_fail=True
+    )
+
+    assert result.exit_code == 1
+    assert "'x/y' exists" in result.stderr
+    assert get_worktree_path(mux_repo_path, "d3").exists()
+    assert _git(mux_repo_path, "branch", "--list", "d3")
+
+
+def test_rename_branch_is_not_blocked_by_a_tag(
+    mux_server: MuxEnvironment, workmux_exe_path: Path, mux_repo_path: Path
+):
+    env = mux_server
+    write_workmux_config(mux_repo_path)
+    run_workmux_add(env, workmux_exe_path, mux_repo_path, "d4")
+    _git(mux_repo_path, "tag", "tg")
+
+    _rename(env, workmux_exe_path, mux_repo_path, "d4 tg --branch")
+
+    assert _git(mux_repo_path, "branch", "--list", "tg")
+
+
+def test_rename_to_the_worktrees_own_branch_name(
+    mux_server: MuxEnvironment, workmux_exe_path: Path, mux_repo_path: Path
+):
+    """`feat-auth` on branch `auth` may become `auth`: the worktree found by
+    that branch is the one being renamed."""
+    env = mux_server
+    write_workmux_config(mux_repo_path)
+    run_workmux_command(
+        env, workmux_exe_path, mux_repo_path, "add auth --name feat-auth"
+    )
+
+    _rename(env, workmux_exe_path, mux_repo_path, "feat-auth auth")
+
+    assert (
+        get_worktree_path(mux_repo_path, "feat-auth").parent.joinpath("auth").exists()
+    )
+
+
+def test_rename_takes_the_branch_back_when_the_move_fails(
+    mux_server: MuxEnvironment, workmux_exe_path: Path, mux_repo_path: Path
+):
+    env = mux_server
+    write_workmux_config(mux_repo_path)
+    run_workmux_add(env, workmux_exe_path, mux_repo_path, "l1")
+    parent = get_worktree_path(mux_repo_path, "l1").parent
+
+    parent.chmod(0o555)
+    try:
+        result = _rename(
+            env, workmux_exe_path, mux_repo_path, "l1 l2 --branch", expect_fail=True
+        )
+    finally:
+        parent.chmod(0o755)
+
+    assert result.exit_code == 1
+    assert "Nothing was renamed" in result.stderr
+    assert _git(mux_repo_path, "branch", "--list", "l1")
+    assert not _git(mux_repo_path, "branch", "--list", "l2")
+    assert _git(mux_repo_path, "config", "--local", "--get", "workmux.worktree.l1.mode")
+    probe = subprocess.run(
+        ["git", "config", "--local", "--get-regexp", r"^workmux\.worktree\.l2\."],
+        cwd=str(mux_repo_path),
+        capture_output=True,
+        check=False,
+    )
+    assert probe.returncode != 0
+
+
+def test_rename_refuses_a_window_name_taken_in_the_same_session_only(
+    mux_server: MuxEnvironment, workmux_exe_path: Path, mux_repo_path: Path
+):
+    env = _require_tmux(mux_server)
+    write_workmux_config(mux_repo_path)
+    run_workmux_add(env, workmux_exe_path, mux_repo_path, "c1")
+    session = env.tmux(
+        ["display-message", "-p", "-t", get_window_name("c1"), "#{session_name}"]
+    ).stdout.strip()
+    env.tmux(["new-window", "-d", "-t", f"{session}:", "-n", get_window_name("c2")])
+    env.new_session("elsewhere")
+    env.tmux(["new-window", "-d", "-t", "elsewhere:", "-n", get_window_name("c3")])
+
+    result = _rename(env, workmux_exe_path, mux_repo_path, "c1 c2", expect_fail=True)
+    assert f"tmux window '{get_window_name('c2')}' already exists" in result.stderr
+
+    _rename(env, workmux_exe_path, mux_repo_path, "c1 c3")
+    assert get_window_name("c3") in env.list_windows_in_session(session)

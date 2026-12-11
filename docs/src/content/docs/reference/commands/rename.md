@@ -13,8 +13,8 @@ workmux rename [old-name] <new-name> [--branch]
 
 ## Arguments
 
-- `[old-name]`: Optional current worktree name (the directory name). Defaults to the current worktree when run from inside one.
-- `<new-name>`: The new handle. This becomes the worktree directory name and the tmux window/session base name.
+- `[old-name]`: Optional current worktree name (the directory name, or the branch). Defaults to the worktree the current directory is in.
+- `<new-name>`: The new handle. This becomes the worktree directory name and the tmux window/session base name. It is slugified like `add --name` (`feat/Auth` becomes `feat-auth`).
 
 ## Options
 
@@ -24,12 +24,17 @@ workmux rename [old-name] <new-name> [--branch]
 
 ## What gets renamed
 
-1. The worktree directory (`git worktree move`)
-2. The tmux window or session (matching duplicates like `wm-feature-2` are renamed preserving their `-N` suffix)
-3. `workmux.worktree.<handle>.*` git config entries (e.g. the stored window/session mode)
-4. Agent state files in `$XDG_STATE_HOME/workmux/agents/*.json` (updates `workdir`, `window_name`, `session_name`)
-5. Sandbox container marker directory, if present
-6. The local git branch, only when `--branch` is passed
+In this order:
+
+1. The local git branch, only when `--branch` is passed
+2. `workmux.worktree.<handle>.*` git config entries (e.g. the stored window/session mode)
+3. The worktree directory (`git worktree move`)
+4. The tmux window or session. Windows are found by the token workmux gives them, in every session, so a window of another worktree with a similar name (`wm-feature-2` of worktree `feature-2`) is left alone. Duplicates of the worktree's own window keep their `-N` suffix. A window or session opened with a name of its own (`--target-name`) keeps it.
+5. Agent state files in `$XDG_STATE_HOME/workmux/agents/*.json` (updates `workdir`, `window_name`, `session_name`) and the sandbox container marker directory, if present
+
+Everything that can be checked is checked first: the target path, another worktree with the new name, the branch (an existing branch, an invalid name, or a branch in its namespace such as `x/y` for `x`), the tmux targets, a lock on the worktree, submodules. If anything is in the way, nothing changes.
+
+If the directory cannot be moved, the branch and the metadata are put back. Once the directory has moved, a failure in a later step (the tmux target, agent state) does not take the rename back: the command reports the failed step and exits with an error.
 
 ## Examples
 
@@ -48,6 +53,5 @@ workmux rename feature-old feature-new --branch
 
 - The main worktree cannot be renamed.
 - Rename is non-destructive: uncommitted changes and untracked files survive.
-- Submodules are not handled specially; `git worktree move` will error out if the worktree contains submodules.
 - Any shell already running inside the old directory will have a stale `$PWD` after the rename. Run `cd` (or `cd <new-path>`) to refresh.
-- Collisions are rejected up front: if the new path, tmux target, or branch already exists, the command aborts before making any changes.
+- From a tmux key binding (`run-shell`), pass `old-name` explicitly and run the command from inside the repository: the binding's working directory is not the worktree.

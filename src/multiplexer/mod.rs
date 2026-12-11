@@ -59,7 +59,7 @@ fn command_with_status_target(
     )
 }
 
-fn adoption_targets(
+pub(crate) fn adoption_targets(
     records: Vec<WindowOwnershipRecord>,
     expected_full_name: &str,
     parent_session: Option<&str>,
