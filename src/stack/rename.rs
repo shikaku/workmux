@@ -331,7 +331,11 @@ impl Member {
             plan: workflow::build(subject, &context)?,
             context,
             targets,
-            suffix: member.suffix.clone().unwrap_or_default(),
+            suffix: entry
+                .suffix
+                .clone()
+                .or_else(|| member.suffix.clone())
+                .unwrap_or_default(),
             hooks_done: entry.hooks_done,
             steps: Steps::default(),
             tmux_renamed: 0,
@@ -352,6 +356,7 @@ impl Member {
             old: names(&self.plan.old, &self.targets.0),
             new: names(&self.plan.new, &self.targets.1),
             hooks_done: self.hooks_done,
+            suffix: (!self.main).then(|| self.suffix.clone()),
         }
     }
 
@@ -676,17 +681,30 @@ impl Rename {
     fn take_back(&mut self, failed: usize, error: anyhow::Error) -> Result<()> {
         let mut left = Vec::new();
         for member in self.members[..failed].iter_mut().rev() {
-            let undone = match member.steps.worktree {
-                Step::Done => workflow::undo_move(&member.plan),
-                _ => Ok(()),
+            // A step that is taken back is not reported as done.
+            if member.steps.worktree == Step::Done {
+                match workflow::undo_move(&member.plan) {
+                    Ok(()) => member.steps.worktree = Step::Skipped,
+                    Err(undo) => {
+                        left.push(format!("{}: {undo:#}", member.name));
+                        continue;
+                    }
+                }
             }
-            .and_then(|()| match member.steps.branch {
-                Step::Done => workflow::undo_branch(&member.plan),
-                _ => Ok(()),
-            });
-            if let Err(undo) = undone {
-                left.push(format!("{}: {undo:#}", member.name));
+            if member.steps.branch == Step::Done {
+                match workflow::undo_branch(&member.plan) {
+                    Ok(()) => member.steps.branch = Step::Skipped,
+                    Err(undo) => left.push(format!("{}: {undo:#}", member.name)),
+                }
             }
+        }
+        // The member that failed puts its own branch back, and may fail at
+        // that too.
+        let member = &self.members[failed];
+        if member.steps.branch == Step::Done
+            && let Some(branch) = &member.plan.new.branch
+        {
+            left.push(format!("{}: its branch is still '{branch}'", member.name));
         }
         let id = self.record.id.clone();
         let everything_back = left.is_empty()

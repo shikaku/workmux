@@ -32,6 +32,11 @@ pub struct PendingMember {
     /// The member's `post_rename` hooks ran through.
     #[serde(default)]
     pub hooks_done: bool,
+    /// What the member's names add to the main worktree's, as the first run
+    /// found it: a later one cannot take it from names that have changed.
+    /// `None` for the main worktree.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub suffix: Option<String>,
 }
 
 /// A member's names on one side of the rename.

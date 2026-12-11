@@ -89,10 +89,13 @@ class Stack:
         out = self.git(repo, "for-each-ref", "--format=%(refname:short)", "refs/heads")
         return set(out.split())
 
-    def record(self, repo: Path, handle: str) -> dict[str, Any]:
+    def record_path(self, repo: Path, handle: str) -> Path:
         stack_id = self.git(repo, "config", f"workmux.worktree.{handle}.stack")
         state = Path(self.env.env["XDG_STATE_HOME"]) / "workmux" / "stacks"
-        return json.loads((state / f"{stack_id}.json").read_text())
+        return state / f"{stack_id}.json"
+
+    def record(self, repo: Path, handle: str) -> dict[str, Any]:
+        return json.loads(self.record_path(repo, handle).read_text())
 
     def configure(self, directory: Path, **config: Any) -> None:
         directory.mkdir(parents=True, exist_ok=True)
@@ -838,10 +841,13 @@ class TestStackOpenClose:
         assert "no conversation to continue" in result.stdout
 
 
-def refusing_moves(stack: Stack, *worktrees: str) -> dict[str, str]:
+def refusing_moves(
+    stack: Stack, *worktrees: str, branches: tuple[str, ...] = ()
+) -> dict[str, str]:
     """The environment of a run in which `git worktree move` fails for the
     worktrees whose paths end with one of `worktrees`: a failure that no check
-    sees coming."""
+    sees coming. `branches` are `git branch -m` calls that fail too, each as
+    `<repository>:<from>:<to>`."""
     directory = stack.env.tmp_path / "git-refusing-moves"
     directory.mkdir(exist_ok=True)
     git = shutil.which("git", path=stack.env.env["PATH"])
@@ -863,6 +869,15 @@ for refused in $WM_TEST_REFUSED_MOVES; do
       ;;
   esac
 done
+for refused in $WM_TEST_REFUSED_BRANCHES; do
+  names=${{refused#*:}}
+  case "$PWD: $* " in
+    *"/${{refused%%:*}}: "*" branch -m ${{names%%:*}} ${{names#*:}} ")
+      echo "fatal: the test refuses to rename the branch ${{names%%:*}}" >&2
+      exit 1
+      ;;
+  esac
+done
 exec {shlex.quote(git)} "$@"
 """
     )
@@ -870,6 +885,7 @@ exec {shlex.quote(git)} "$@"
     return {
         "PATH": f"{directory}:{stack.env.env['PATH']}",
         "WM_TEST_REFUSED_MOVES": " ".join(worktrees),
+        "WM_TEST_REFUSED_BRANCHES": " ".join(branches),
     }
 
 
@@ -2370,6 +2386,79 @@ class TestStackRenameRecovery:
         assert {"feat-y"} == {
             member["branch"] for member in stack.record(stack.shop, "feat-y")["members"]
         }
+
+    def test_a_branch_that_did_not_come_back_keeps_the_rename_unfinished(
+        self, stack: Stack
+    ):
+        """The member that failed to move could not get its old branch back
+        either: the stack is not where it was, whatever the others did."""
+        stack.run("add feat-x -b")
+
+        result = stack.run(
+            "rename feat-x feat-y -b --json",
+            expect_fail=True,
+            pre_run_env=refusing_moves(
+                stack, "portal__worktrees/feat-x", branches=("portal:feat-y:feat-x",)
+            ),
+        )
+
+        assert result.exit_code == 10
+        assert "The stack was not renamed" not in result.stderr
+        cms, portal = json.loads(result.stdout)["members"]
+        assert portal["steps"]["worktree"]["status"] == "failed"
+        assert portal["steps"]["branch"]["status"] == "done"
+        # The main worktree was taken back, and is not reported as renamed.
+        assert cms["steps"]["worktree"]["status"] == "skipped"
+        assert cms["steps"]["branch"]["status"] == "skipped"
+        assert "feat-y" in stack.branches(stack.portal)
+        assert stack.worktree(stack.shop, "feat-x").exists()
+        assert "feat-x" in stack.branches(stack.shop)
+        record = stack.record(stack.shop, "feat-x")
+        assert record["rename"]["new_name"] == "feat-y"
+        assert [member["branch"] for member in record["members"]] == [
+            "feat-x",
+            "feat-y",
+        ]
+
+        stack.run("rename feat-x feat-y -b")
+
+        self.assert_renamed(stack)
+        for repo in (stack.shop, stack.portal):
+            assert "feat-y" in stack.branches(repo)
+            assert "feat-x" not in stack.branches(repo)
+
+    def test_a_second_run_keeps_the_suffix_of_an_older_record(self, stack: Stack):
+        """A record written before suffixes were kept has none. The first run
+        takes it from the names; the second cannot, once the main worktree
+        has its new name, and must not write an empty one down."""
+        stack.configure(
+            stack.cms,
+            stack={"portal": {"path": "../../../portal", "suffix": "-api"}},
+        )
+        stack.run("add feat-x -b")
+        path = stack.record_path(stack.shop, "feat-x")
+        record = json.loads(path.read_text())
+        for member in record["members"]:
+            member.pop("suffix", None)
+        path.write_text(json.dumps(record))
+
+        # The member does not move, and the main worktree does not move back.
+        result = stack.run(
+            "rename feat-x feat-y",
+            expect_fail=True,
+            pre_run_env=refusing_moves(
+                stack, "portal__worktrees/feat-x-api", "shop__worktrees/feat-y"
+            ),
+        )
+        assert result.exit_code == 10
+        stack.run("rename feat-x feat-y")
+
+        assert stack.worktree(stack.portal, "feat-y-api").exists()
+        record = stack.record(stack.portal, "feat-y-api")
+        assert [member.get("suffix") for member in record["members"]] == [None, "-api"]
+        stack.run("rename feat-y feat-z")
+        assert stack.worktree(stack.shop, "feat-z").exists()
+        assert stack.worktree(stack.portal, "feat-z-api").exists()
 
     def test_agent_state_that_was_not_written_is_written_by_the_next_run(
         self, agents: Stack
