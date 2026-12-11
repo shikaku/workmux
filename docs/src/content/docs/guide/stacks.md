@@ -157,6 +157,8 @@ Everything is checked first. Uncommitted changes in any worktree keep all of the
 
 `workmux rename` renames the directories and the windows of all worktrees, with `--branch` the branches too. The new name is that of the main worktree: the others keep their suffixes, and their windows are called `<new name>-<member>`. A window opened with a name of its own keeps it. There is no `--only`: a member's name follows that of the main worktree.
 
-Everything is checked first. When a worktree cannot be renamed after all, the others get their old names back. Agents and servers that are running have to be restarted: they keep the old path.
+Everything is checked first, in every repository: nothing is renamed while something is in the way of any member. When a worktree cannot be moved after all, the others get their old names back, and the command exits with 1 once it has seen that they have. A step that fails after the moves (a window, agent state, a `post_rename` hook) or a move that cannot be taken back leaves the rename unfinished: the command exits with 10, and the same command run again finishes it. See [`rename`](/reference/commands/rename/#stacks) for the hooks of the members, `--dry-run` and `--json`.
+
+Agents and servers that are running have to be restarted: they keep the old path.
 
 A sandboxed agent's `merge` and `close` act on its own worktree alone.

@@ -11,7 +11,7 @@ git branch.
 workmux rename [old-name] <new-name> [--branch] [--dry-run] [--json]
 ```
 
-In a [stack](/guide/stacks/#renaming), all worktrees are renamed; there is no way to rename one alone. `--dry-run` and `--json` do not support stacks; `workmux stack info --json` tells whether a worktree is in one.
+In a [stack](/guide/stacks/#renaming), all worktrees are renamed; there is no way to rename one alone. See [Stacks](#stacks) below for what differs.
 
 ## Arguments
 
@@ -33,11 +33,13 @@ In this order:
 1. The local git branch, only when `--branch` is passed
 2. `workmux.worktree.<handle>.*` git config entries (e.g. the stored window/session mode)
 3. The worktree directory (`git worktree move`)
-4. The tmux window or session. Windows are found by the token workmux gives them, in every session, so a window of another worktree with a similar name (`wm-feature-2` of worktree `feature-2`) is left alone. Duplicates of the worktree's own window keep their `-N` suffix. A window or session opened with a name of its own (`--target-name`) keeps it.
+4. The tmux window or session. Windows are found by the token workmux gives them, in every session, so a window of another worktree with a similar name (`wm-feature-2` of worktree `feature-2`) is left alone. Windows of an older workmux have no token: they are taken for the worktree's when they have its name and are in its directory, and are given the token. Duplicates of the worktree's own window keep their `-N` suffix. A window or session opened with a name of its own (`--target-name`) keeps it.
 5. Agent state files in `$XDG_STATE_HOME/workmux/agents/*.json` (updates `workdir`, `window_name`, `session_name`) and the sandbox container markers of the worktree
 6. The `post_rename` hooks run, in the new directory (see [Lifecycle hooks](/guide/configuration/#lifecycle-hooks))
 
 Everything that can be checked is checked first: the target path, another worktree with the new name, the branch (an existing branch, an invalid name, or a branch in its namespace such as `x/y` for `x`), the tmux targets, a lock on the worktree, submodules. If anything is in the way, nothing changes.
+
+A window name is taken only in the session the window is in. Two windows without a token that both have the worktree's name are in the way: workmux cannot tell which one is the worktree's. So is an open window or tab in a backend that cannot rename one (all but tmux and rex): close it first.
 
 If the directory cannot be moved, the branch and the metadata are put back.
 
@@ -95,8 +97,69 @@ Once the directory has moved, a failure in a later step (the tmux target, agent 
 
 - `resumed`: the directory had moved already; this run finishes an earlier rename.
 - `mux`: `null` when workmux opens no tmux target for the worktree or tmux is not running. In session mode: `{"mode": "session", "name", "new_name", "exists"}`.
-- `problems`: why the rename cannot be done; filled by `--dry-run`.
+- `problems`: why the rename cannot be done. A refused rename prints the plan with them, with or without `--dry-run`, and exits with 1.
 - `steps` (not with `--dry-run`): each is `done`, `already` (an earlier run did it), `skipped` (nothing to do) or `failed` with an `error`.
+
+## Stacks
+
+`workmux rename` on a worktree of a [stack](/guide/stacks/#renaming) renames every member. `<new-name>` is what the main worktree is to be called, whichever member `[old-name]` names.
+
+The order differs: the branches, metadata and directories of all members first, then the windows or sessions, agent state and hooks of all members. If a member cannot be moved, the members moved before it are moved back.
+
+| Code | Meaning for a stack                                                                                                             |
+| ---- | ------------------------------------------------------------------------------------------------------------------------------- |
+| 0    | Every member is renamed                                                                                                         |
+| 1    | Nothing was changed: something is in the way, or a move failed and every member is back where it was                            |
+| 10   | `rename_incomplete`: a move could not be taken back, or a step after the moves failed. Run the same command again to finish it. |
+
+A rename that is not finished is kept in the stack's record, with every member's names on both sides. The same command, run again in a repository of the stack, goes on from wherever each member is, and only forward. It is found by what the member was called before (`<old-name>`, or its old branch). Another `<new-name>` or another `--branch` is refused, with the command that finishes the rename. Until it is finished, `rm`, `merge` and `rebase` work on the stack as usual, unless a member stopped between its names (its directory moved and its metadata did not, or the other way round): then they name the command to run first.
+
+The `post_rename` hooks run for each member whose directory or branch was renamed, from the config of its own project, in the root of its new worktree, with the variables of the single rename and:
+
+- `WM_STACK_MEMBER`: the member's name
+- `WM_CONFIG_DIR`: the directory of the member's project in the new worktree
+- `WM_STACK_DIR_<NAME>`: the new project directory of each other member, for the main worktree's hooks
+
+The members' hooks run first and the main worktree's last. A failed hook does not stop the other members' hooks; the main worktree's then waits for the next run. A member whose hooks ran through is not run again by that run, unless the process stopped right after them, so hooks must still be safe to repeat.
+
+The JSON output is that of a single rename for the member the command named, followed by the stack and all its members:
+
+```json
+{
+  "old": {
+    "handle": "feat-x",
+    "path": "/shop__worktrees/feat-x",
+    "dir": "/shop__worktrees/feat-x/packages/cms",
+    "branch": "feat-x"
+  },
+  "new": {
+    "handle": "feat-y",
+    "path": "...",
+    "dir": "...",
+    "branch": "feat-x"
+  },
+  "resumed": false,
+  "mux": { "mode": "window", "windows": [] },
+  "problems": [],
+  "steps": {
+    "branch": { "status": "skipped" },
+    "worktree": { "status": "done" }
+  },
+  "tmux_renamed": 1,
+  "agents_migrated": 0,
+  "stack": { "id": "feat-x-b7325cc4", "project": "cms", "feature": "feat-x" },
+  "members": [
+    { "name": "cms", "main": true, "old": {}, "new": {}, "steps": {} },
+    { "name": "portal", "main": false, "old": {}, "new": {}, "steps": {} }
+  ]
+}
+```
+
+- `stack` is there for a stack only.
+- `dir` is the directory of the member's project inside the worktree; `path` is the worktree's root.
+- `members` are all members, each with the fields of a single rename, `name` and `main`.
+- `problems` at the top are those of every member, each with the member's name in front. A member's own are in `members`.
+- The exit code is 10 when a step of any member failed, also when those of the named member are all done.
 
 ## Examples
 
