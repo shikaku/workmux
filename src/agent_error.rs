@@ -1,5 +1,5 @@
-//! Failures of commands that drive an agent, each with a stable name and
-//! exit code that scripts can tell apart.
+//! Failures of commands that drive an agent, and of a rename left half done,
+//! each with a stable name and exit code that scripts can tell apart.
 
 use std::fmt;
 
@@ -21,6 +21,9 @@ pub enum AgentErrorKind {
     Timeout,
     /// workmux does not know how the agent invokes a skill.
     SkillUnsupported,
+    /// `workmux rename` changed something but not everything; running it
+    /// again finishes the job.
+    RenameIncomplete,
 }
 
 impl AgentErrorKind {
@@ -34,6 +37,7 @@ impl AgentErrorKind {
             Self::StatusUnknown => "agent_status_unknown",
             Self::Timeout => "timeout",
             Self::SkillUnsupported => "skill_unsupported",
+            Self::RenameIncomplete => "rename_incomplete",
         }
     }
 
@@ -47,6 +51,7 @@ impl AgentErrorKind {
             Self::StatusUnknown => 8,
             Self::Timeout => 124,
             Self::SkillUnsupported => 9,
+            Self::RenameIncomplete => 10,
         }
     }
 }

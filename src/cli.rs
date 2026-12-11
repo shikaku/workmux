@@ -581,6 +581,14 @@ enum Commands {
         /// Also rename the underlying git branch to match the new handle
         #[arg(short = 'b', long)]
         branch: bool,
+
+        /// Show what would be renamed and what is in the way, without changing anything
+        #[arg(long)]
+        dry_run: bool,
+
+        /// Print the result as JSON: names, tmux targets and the outcome of each step
+        #[arg(long)]
+        json: bool,
     },
 
     /// Remove a worktree, tmux window, and branch without merging
@@ -1432,9 +1440,14 @@ pub fn run() -> Result<()> {
             keep_branch,
             only,
         } => command::remove::run(names, gone, all, force, keep_branch, only),
-        Commands::Rename { names, branch } => {
+        Commands::Rename {
+            names,
+            branch,
+            dry_run,
+            json,
+        } => {
             reject_remote("rename", names.iter())?;
-            command::rename::run(names, branch)
+            command::rename::run(names, branch, dry_run, json)
         }
         Commands::List {
             pr,
