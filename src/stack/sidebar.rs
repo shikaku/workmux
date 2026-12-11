@@ -196,6 +196,7 @@ mod tests {
             branch: "feat/x".to_string(),
             worktree: worktree.to_path_buf(),
             dir: worktree.to_path_buf(),
+            suffix: None,
         };
         let record = StackRecord {
             id: "feat-x-1".to_string(),
@@ -205,6 +206,7 @@ mod tests {
                 member("main", &worktree),
                 member("portal", &root.join("portal__worktrees/feat-x")),
             ],
+            rename: None,
         };
         std::fs::write(
             stacks.join("feat-x-1.json"),

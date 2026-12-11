@@ -162,6 +162,11 @@ pub fn plan_bulk(
     let mut removable = Vec::new();
     let mut fetched = Vec::new();
     for stack in stacks {
+        // One stack that a rename left halfway does not keep the others.
+        if let Err(halfway) = stack.ensure_settled() {
+            println!("Keeping the stack '{}': {halfway:#}", stack.feature);
+            continue;
+        }
         let targets = Target::of_stack(stack)?;
         if gone {
             fetch(&targets, &mut fetched)?;
@@ -258,6 +263,7 @@ impl Target {
     }
 
     pub fn of_stack(record: &StackRecord) -> Result<Vec<Self>> {
+        record.ensure_settled()?;
         record.live_members().map(Self::of_member).collect()
     }
 

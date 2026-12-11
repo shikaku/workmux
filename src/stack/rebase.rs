@@ -16,6 +16,7 @@ enum Outcome {
 }
 
 pub fn run(record: &StackRecord) -> Result<()> {
+    record.ensure_settled()?;
     let mut failed = Vec::new();
     let mut summary = Vec::new();
     for member in record.live_members() {
