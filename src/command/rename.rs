@@ -50,6 +50,11 @@ pub fn run(names: Vec<String>, rename_branch: bool, dry_run: bool, json: bool) -
         return Ok(());
     }
 
+    // A script reads why from the same place as with --dry-run.
+    if json && !plan.problems.is_empty() {
+        println!("{}", serde_json::to_string_pretty(&plan)?);
+    }
+
     // Hook output must not mix with the JSON on stdout.
     let hook_output = if json {
         ShellOutput::RedirectToStderr

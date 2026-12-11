@@ -65,6 +65,19 @@ pub(crate) fn adoption_targets(
     parent_session: Option<&str>,
     worktree_path: &Path,
 ) -> Vec<OwnedWindowTarget> {
+    adoption_candidates(records, expected_full_name, parent_session, worktree_path)
+        .unwrap_or_default()
+}
+
+/// The windows without a token that go by the worktree's name and are in its
+/// directory. `Err` names a window name that two of them share: then none can
+/// be told to be the worktree's.
+pub(crate) fn adoption_candidates(
+    records: Vec<WindowOwnershipRecord>,
+    expected_full_name: &str,
+    parent_session: Option<&str>,
+    worktree_path: &Path,
+) -> Result<Vec<OwnedWindowTarget>, String> {
     let canonical_worktree = crate::util::canon_or_self(worktree_path);
     let duplicate_prefix = format!("{expected_full_name}-");
     let mut candidates: HashMap<String, OwnedWindowTarget> = HashMap::new();
@@ -111,7 +124,7 @@ pub(crate) fn adoption_targets(
             .insert(candidate.target.full_name.clone(), window_id.clone())
             .is_some_and(|existing_id| existing_id != *window_id)
         {
-            return Vec::new();
+            return Err(candidate.target.full_name.clone());
         }
     }
 
@@ -122,7 +135,7 @@ pub(crate) fn adoption_targets(
             .cmp(&b.target.full_name)
             .then_with(|| a.target.window_id.cmp(&b.target.window_id))
     });
-    candidates
+    Ok(candidates)
 }
 
 /// Main trait for terminal multiplexer backends.
@@ -289,6 +302,12 @@ pub trait Multiplexer: Send + Sync {
 
     fn kill_window_target(&self, target: &WindowTarget) -> Result<()> {
         self.kill_window(&target.full_name)
+    }
+
+    /// Whether the backend can rename a window or session that is open. The
+    /// rename methods below fail where it cannot.
+    fn supports_rename(&self) -> bool {
+        false
     }
 
     /// Rename a window from its full name to a new full name.

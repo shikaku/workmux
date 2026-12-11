@@ -84,11 +84,6 @@ pub fn local_branch_exists_in(branch_name: &str, workdir: Option<&Path>) -> Resu
 /// Why a new local branch cannot be called `name`, if it cannot: the name is
 /// invalid, taken, or collides with a branch in its namespace (`a` blocks
 /// `a/b`, and `a/b` blocks `a`).
-pub fn branch_name_conflict(name: &str) -> Result<Option<String>> {
-    branch_name_conflict_in(name, None)
-}
-
-/// `branch_name_conflict` for the repository at `workdir`.
 pub fn branch_name_conflict_in(name: &str, workdir: Option<&Path>) -> Result<Option<String>> {
     let git = || match workdir {
         Some(path) => Cmd::new("git").workdir(path),

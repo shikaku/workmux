@@ -7,9 +7,14 @@
 //! same rename again finishes one that stopped halfway. The moved worktree's
 //! metadata says what it was called (`renamed-from`), which is how a later
 //! run tells an unfinished rename from a worktree that only has the new name.
+//!
+//! The rename of a stack (`crate::stack::rename`) is made of the same parts,
+//! one worktree at a time: `build` plans a worktree whose names are given,
+//! `check_mux` looks at the tmux names of all of them together, and the
+//! steps are there to be run in the stack's own order.
 
-use std::collections::HashSet;
-use std::path::{Path, PathBuf};
+use std::collections::{HashMap, HashSet};
+use std::path::PathBuf;
 
 use anyhow::{Context, Result, anyhow, bail};
 use regex::Regex;
@@ -19,7 +24,7 @@ use tracing::{info, warn};
 use crate::cmd::{self, ShellOutput};
 use crate::config::MuxMode;
 use crate::multiplexer::util::prefixed;
-use crate::multiplexer::{OwnedWindowTarget, WindowTarget, adoption_targets};
+use crate::multiplexer::{OwnedWindowTarget, WindowTarget, adoption_candidates};
 use crate::state::StateStore;
 use crate::util::canon_or_self;
 use crate::{git, naming};
@@ -36,6 +41,9 @@ const RENAMED_FROM_BRANCH: &str = "renamed-from-branch";
 pub struct Names {
     pub handle: String,
     pub path: PathBuf,
+    /// Directory of the worktree's project. Told for a member of a stack.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub dir: Option<PathBuf>,
     /// `None` for a detached HEAD.
     pub branch: Option<String>,
 }
@@ -67,8 +75,7 @@ pub enum MuxPlan {
 pub struct RenamePlan {
     pub old: Names,
     pub new: Names,
-    /// The directory was moved by an earlier rename that stopped halfway;
-    /// this one finishes it.
+    /// An earlier rename stopped halfway; this one finishes it.
     pub resumed: bool,
     /// `None` when workmux opens no tmux target for the worktree, or tmux is
     /// not running.
@@ -81,7 +88,15 @@ pub struct RenamePlan {
 
 #[derive(Debug, Clone, Default)]
 struct Internal {
+    /// The repository's main worktree, where git runs.
+    repo: PathBuf,
     rename_branch: bool,
+    /// The directory is at the new path already.
+    moved: bool,
+    /// The handle the metadata was under when the plan was made.
+    meta_handle: String,
+    /// Record in the metadata what the worktree was called.
+    marks_origin: bool,
     /// The canonical path before the move, which agent state is keyed by.
     old_canonical: PathBuf,
     /// The branch to rename, from and to.
@@ -91,6 +106,8 @@ struct Internal {
     /// Prefixed names of the tmux target before and after.
     old_full: String,
     new_full: String,
+    /// The session the worktree's windows were opened in, when it is stored.
+    parent_session: Option<String>,
     /// Windows without a token, taken over before they are renamed: window
     /// id and whether it is the primary one.
     adopt: Vec<(String, bool)>,
@@ -111,7 +128,7 @@ pub enum Step {
 }
 
 impl Step {
-    fn failed(error: &anyhow::Error) -> Self {
+    pub(crate) fn failed(error: &anyhow::Error) -> Self {
         Self::Failed {
             error: format!("{error:#}"),
         }
@@ -262,76 +279,12 @@ pub fn plan(
         );
     }
 
-    let mut problems = Vec::new();
-    if detached_branch {
-        problems.push(
-            "the worktree is on a detached HEAD, so --branch has no branch to rename \
-             (omit --branch to rename only the worktree)"
-                .to_string(),
-        );
-    }
-    if moves {
-        if let Some(reason) = git::worktree_move_blocker(&old_path)? {
-            problems.push(reason);
-        }
-        if new_path.exists() {
-            problems.push(format!("'{}' already exists", new_path.display()));
-        }
-        if let Some((path, _)) = by_handle(&new_handle)
-            && path != &new_path
-        {
-            problems.push(format!(
-                "another worktree is named '{}': {}",
-                new_handle,
-                path.display()
-            ));
-        }
-        if git::worktree_meta_present(&new_handle) {
-            problems.push(format!(
-                "git config already holds workmux metadata for '{new_handle}' \
-                 (remove it with 'git config --local --remove-section workmux.worktree.{new_handle}')"
-            ));
-        }
-    }
-    if let Some((_, new)) = &branch_rename
-        && let Some(reason) = git::branch_name_conflict(new)?
-    {
-        problems.push(reason);
-    }
-
-    let old_canonical = if resumed {
-        let parent = current_path
-            .parent()
-            .ok_or_else(|| anyhow!("Cannot determine parent directory of worktree"))?;
-        canon_or_self(parent).join(&old_handle)
-    } else {
-        canon_or_self(&old_path)
-    };
-    let mut inner = Internal {
-        rename_branch,
-        old_canonical,
-        branch: branch_rename,
-        ..Internal::default()
-    };
-    let meta_handle = if resumed { &new_handle } else { &old_handle };
-    let mux = plan_mux(
-        context,
-        meta_handle,
-        &old_handle,
-        &new_handle,
-        &current_path,
-        resumed,
-        &mut inner,
-        &mut problems,
-    )?;
-
     // A finished rename knows the branch from before it.
     let branch_before = resumed
         .then(|| git::get_worktree_meta_in(&new_handle, RENAMED_FROM_BRANCH, None))
         .flatten()
         .or_else(|| {
-            inner
-                .branch
+            branch_rename
                 .as_ref()
                 .map(|(old, _)| old.clone())
                 .or_else(|| branch.clone())
@@ -341,18 +294,134 @@ pub fn plan(
     } else {
         branch.clone()
     };
-    Ok(RenamePlan {
+    let subject = Subject {
+        meta_handle: if resumed { &new_handle } else { &old_handle }.clone(),
         old: Names {
             handle: old_handle,
             path: old_path,
+            dir: None,
             branch: branch_before,
         },
         new: Names {
             handle: new_handle,
             path: new_path,
+            dir: None,
             branch: new_branch,
         },
         resumed,
+        moved: resumed,
+        rename_branch,
+        branch: branch_rename,
+        targets: None,
+        marks_origin: true,
+        own_stack: None,
+    };
+    let mut plan = build(subject, context)?;
+    if detached_branch {
+        plan.problems.insert(
+            0,
+            "the worktree is on a detached HEAD, so --branch has no branch to rename \
+             (omit --branch to rename only the worktree)"
+                .to_string(),
+        );
+    }
+    check_mux(context, &mut [&mut plan])?;
+    Ok(plan)
+}
+
+/// A worktree to rename, with everything about it given: nothing here is
+/// looked up by a name the user typed.
+pub(crate) struct Subject {
+    pub old: Names,
+    pub new: Names,
+    /// An earlier run started this rename.
+    pub resumed: bool,
+    /// The directory is at `new.path` already.
+    pub moved: bool,
+    /// The handle the worktree's metadata is under.
+    pub meta_handle: String,
+    pub rename_branch: bool,
+    /// The branch rename that is still to do.
+    pub branch: Option<(String, String)>,
+    /// Names of the tmux target before and after, without the prefix. `None`
+    /// names it after the handle, unless it was opened with a name of its
+    /// own, which it keeps.
+    pub targets: Option<(String, String)>,
+    /// Record in the moved metadata what the worktree was called.
+    pub marks_origin: bool,
+    /// The id of the worktree's stack: metadata under the new handle that
+    /// names it was left by this rename, and is not in the way.
+    pub own_stack: Option<String>,
+}
+
+/// Plan the rename of one worktree of `context`'s repository: what git has
+/// against it, and its tmux target. The tmux names that are taken are left
+/// to `check_mux`, which sees every worktree that is renamed.
+pub(crate) fn build(subject: Subject, context: &WorkflowContext) -> Result<RenamePlan> {
+    let repo = context.main_worktree_root.clone();
+    let workdir = Some(repo.as_path());
+    let (old, new) = (&subject.old, &subject.new);
+    let mut problems = Vec::new();
+
+    if !subject.moved && old.handle != new.handle {
+        if let Some(reason) = git::worktree_move_blocker_in(&old.path, workdir)? {
+            problems.push(reason);
+        }
+        if new.path.exists() {
+            problems.push(format!("'{}' already exists", new.path.display()));
+        }
+        let named_alike = git::list_worktrees_in(workdir)?
+            .into_iter()
+            .find(|(path, _)| {
+                path.file_name().is_some_and(|name| *name == *new.handle) && *path != new.path
+            });
+        if let Some((path, _)) = named_alike {
+            problems.push(format!(
+                "another worktree is named '{}': {}",
+                new.handle,
+                path.display()
+            ));
+        }
+        let own = subject.own_stack.is_some()
+            && git::get_worktree_meta_in(&new.handle, "stack", workdir) == subject.own_stack;
+        if !own && git::worktree_meta_present_in(&new.handle, workdir) {
+            problems.push(format!(
+                "git config already holds workmux metadata for '{0}' \
+                 (remove it with 'git config --local --remove-section workmux.worktree.{0}')",
+                new.handle
+            ));
+        }
+    }
+    if let Some((_, new_branch)) = &subject.branch
+        && let Some(reason) = git::branch_name_conflict_in(new_branch, workdir)?
+    {
+        problems.push(reason);
+    }
+
+    let old_canonical = if old.path.exists() {
+        canon_or_self(&old.path)
+    } else {
+        let parent = old
+            .path
+            .parent()
+            .ok_or_else(|| anyhow!("Cannot determine parent directory of worktree"))?;
+        canon_or_self(parent).join(&old.handle)
+    };
+    let mut inner = Internal {
+        repo,
+        rename_branch: subject.rename_branch,
+        moved: subject.moved,
+        meta_handle: subject.meta_handle.clone(),
+        marks_origin: subject.marks_origin,
+        old_canonical,
+        branch: subject.branch.clone(),
+        ..Internal::default()
+    };
+    let mux = discover_mux(context, &subject, &mut inner, &mut problems)?;
+    Ok(RenamePlan {
+        old: subject.old,
+        new: subject.new,
+        resumed: subject.resumed,
         mux,
         problems,
         inner,
@@ -360,40 +429,39 @@ pub fn plan(
 }
 
 /// Find the tmux target of the worktree and what it is to be called.
-#[allow(clippy::too_many_arguments)]
-fn plan_mux(
+fn discover_mux(
     context: &WorkflowContext,
-    meta_handle: &str,
-    old_handle: &str,
-    new_handle: &str,
-    worktree: &Path,
-    resumed: bool,
+    subject: &Subject,
     inner: &mut Internal,
     problems: &mut Vec<String>,
 ) -> Result<Option<MuxPlan>> {
-    let mode = git::get_worktree_mode(meta_handle);
+    let workdir = Some(inner.repo.as_path());
+    let meta_handle = subject.meta_handle.as_str();
+    let (old_handle, new_handle) = (&subject.old.handle, &subject.new.handle);
+    let mode = git::get_worktree_mode_opt_in(meta_handle, workdir).unwrap_or(MuxMode::Window);
     let (key, stored) = match mode {
         MuxMode::Window => (
             "target-window",
-            git::get_worktree_target_window(meta_handle),
+            git::get_worktree_target_window_in(meta_handle, workdir),
         ),
         MuxMode::Session => (
             "target-session",
-            git::get_worktree_target_session(meta_handle),
+            git::get_worktree_target_session_in(meta_handle, workdir),
         ),
     };
-    // A target opened with a name of its own keeps it.
-    let (old_target, new_target) = match stored.as_deref() {
-        Some(name) if name != old_handle && name != new_handle => (name, name),
-        _ => (old_handle, new_handle),
+    let (old_target, new_target) = match (&subject.targets, stored.as_deref()) {
+        (Some((old, new)), _) => (old.as_str(), new.as_str()),
+        // A target opened with a name of its own keeps it.
+        (None, Some(name)) if name != old_handle && name != new_handle => (name, name),
+        (None, _) => (old_handle.as_str(), new_handle.as_str()),
     };
-    if stored.as_deref() == Some(old_handle) && old_handle != new_handle {
-        inner.target_meta = Some((key, new_handle.to_string()));
+    if stored.as_deref() == Some(old_target) && old_target != new_target {
+        inner.target_meta = Some((key, new_target.to_string()));
     }
     inner.old_full = prefixed(&context.prefix, old_target);
     inner.new_full = prefixed(&context.prefix, new_target);
 
-    if !git::get_worktree_attachment(meta_handle).manages_mux()
+    if !git::get_worktree_attachment_in(meta_handle, workdir).manages_mux()
         || !context.mux.is_running().unwrap_or(false)
     {
         return Ok(None);
@@ -402,9 +470,6 @@ fn plan_mux(
     let (old_full, new_full) = (inner.old_full.clone(), inner.new_full.clone());
     if mode == MuxMode::Session {
         let exists = context.mux.session_exists(&old_full)?;
-        if old_full != new_full && context.mux.session_exists(&new_full)? && (exists || !resumed) {
-            problems.push(format!("tmux session '{new_full}' already exists"));
-        }
         return Ok(Some(MuxPlan::Session {
             name: old_full,
             new_name: new_full,
@@ -412,72 +477,69 @@ fn plan_mux(
         }));
     }
 
-    let parent_session = git::get_worktree_window_session(meta_handle);
-    let (ours, others) = if context.mux.supports_window_ownership() {
+    let worktree = if subject.moved {
+        &subject.new.path
+    } else {
+        &subject.old.path
+    };
+    let resumed = subject.resumed;
+    inner.parent_session = git::get_worktree_window_session_in(meta_handle, workdir);
+    let parent_session = inner.parent_session.as_deref();
+    let ours: Vec<WindowTarget> = if context.mux.supports_window_ownership() {
         let records = context.mux.window_ownership_records()?;
-        let mut owned: Vec<OwnedWindowTarget> = match git::get_worktree_window_token(meta_handle) {
-            Some(token) => context.mux.owned_window_targets(&token)?,
-            None => Vec::new(),
+        let mut owned: Vec<OwnedWindowTarget> =
+            match git::get_worktree_window_token_in(meta_handle, workdir) {
+                Some(token) => context.mux.owned_window_targets(&token)?,
+                None => Vec::new(),
+            };
+        // Windows of an older workmux carry no token: they are known by
+        // their name and the directory they are in. Looked for each time, as
+        // an earlier run may have marked some of them only.
+        let legacy =
+            |name: &str| adoption_candidates(records.clone(), name, parent_session, worktree);
+        let found = match legacy(&old_full) {
+            Ok(found) if found.is_empty() && resumed => legacy(&new_full),
+            found => found,
         };
-        if owned.is_empty() {
-            // Windows of an older workmux carry no token: they are known by
-            // their name and the directory they are in.
-            owned = adoption_targets(
-                records.clone(),
-                &old_full,
-                parent_session.as_deref(),
-                worktree,
-            );
-            if owned.is_empty() && resumed {
-                owned = adoption_targets(
-                    records.clone(),
-                    &new_full,
-                    parent_session.as_deref(),
-                    worktree,
-                );
+        match found {
+            Ok(found) => {
+                let has_primary = owned.iter().any(|window| window.is_primary);
+                inner.adopt = found
+                    .iter()
+                    .filter_map(|window| {
+                        Some((
+                            window.target.window_id.clone()?,
+                            window.is_primary && !has_primary,
+                        ))
+                    })
+                    .collect();
+                owned.extend(found);
             }
-            inner.adopt = owned
-                .iter()
-                .filter_map(|window| Some((window.target.window_id.clone()?, window.is_primary)))
-                .collect();
+            Err(name) => problems.push(format!(
+                "several tmux windows are called '{name}' and none is marked as the \
+                 worktree's: close or rename all but one"
+            )),
         }
-        let ids: HashSet<&str> = owned
-            .iter()
-            .filter_map(|window| window.target.window_id.as_deref())
-            .collect();
-        // A name is taken only in the session the window is in.
-        let sessions: HashSet<&str> = owned
-            .iter()
-            .filter_map(|window| window.target.parent_session.as_deref())
-            .collect();
-        let others: HashSet<String> = records
-            .iter()
-            .filter(|record| !ids.contains(record.window_id.as_str()))
-            .filter(|record| sessions.contains(record.session_name.as_str()))
-            .map(|record| record.window_name.clone())
-            .collect();
-        let ours: Vec<WindowTarget> = owned.into_iter().map(|window| window.target).collect();
-        (ours, others)
+        owned.into_iter().map(|window| window.target).collect()
     } else {
         // Backends that cannot mark windows know them by name only.
-        let names = match parent_session.as_deref() {
-            Some(session) => context.mux.get_window_names_in_session(session)?,
-            None => context.mux.get_all_window_names()?,
-        };
         let old_pattern = duplicate_name_regex(&old_full);
         let new_pattern = duplicate_name_regex(&new_full);
-        let (ours, others): (Vec<String>, Vec<String>) = names.into_iter().partition(|name| {
-            old_pattern.is_match(name) || (resumed && new_pattern.is_match(name))
-        });
-        let ours = ours
+        window_names(context, parent_session)?
             .into_iter()
-            .map(|name| WindowTarget::new(name, parent_session.clone()))
-            .collect();
-        (ours, others.into_iter().collect())
+            .filter(|name| old_pattern.is_match(name) || (resumed && new_pattern.is_match(name)))
+            .map(|name| WindowTarget::new(name, inner.parent_session.clone()))
+            .collect()
     };
 
-    let windows: Vec<WindowPlan> = ours
+    // A window linked into several sessions is listed once for each.
+    let mut seen = HashSet::new();
+    let windows = ours
         .into_iter()
+        .filter(|window| match &window.window_id {
+            Some(id) => seen.insert(id.clone()),
+            None => true,
+        })
         .map(|window| WindowPlan {
             new_name: remap_duplicate_name(&window.full_name, &old_full, &new_full),
             id: window.window_id,
@@ -485,12 +547,160 @@ fn plan_mux(
             name: window.full_name,
         })
         .collect();
-    for window in &windows {
-        if window.new_name != window.name && others.contains(&window.new_name) {
-            problems.push(format!("tmux window '{}' already exists", window.new_name));
+    Ok(Some(MuxPlan::Window { windows }))
+}
+
+fn window_names(
+    context: &WorkflowContext,
+    parent_session: Option<&str>,
+) -> Result<HashSet<String>> {
+    match parent_session {
+        Some(session) => context.mux.get_window_names_in_session(session),
+        None => context.mux.get_all_window_names(),
+    }
+}
+
+/// Add to the plans the tmux names that are in the way. `plans` are all the
+/// worktrees one command renames: a name is free when the window that has it
+/// now gives it up in the same rename, and taken when another of them is to
+/// get it or keeps it.
+pub(crate) fn check_mux(context: &WorkflowContext, plans: &mut [&mut RenamePlan]) -> Result<()> {
+    let mux = context.mux.as_ref();
+    let mut found: Vec<(usize, String)> = Vec::new();
+
+    if !mux.supports_rename() {
+        for (index, plan) in plans.iter().enumerate() {
+            let open = match &plan.mux {
+                Some(MuxPlan::Window { windows }) => windows
+                    .iter()
+                    .find(|window| window.name != window.new_name)
+                    .map(|window| window.name.as_str()),
+                Some(MuxPlan::Session {
+                    name,
+                    new_name,
+                    exists: true,
+                }) if name != new_name => Some(name.as_str()),
+                _ => None,
+            };
+            if let Some(name) = open {
+                found.push((
+                    index,
+                    format!(
+                        "'{name}' is open, and the {} backend cannot rename it: close it first",
+                        mux.name()
+                    ),
+                ));
+            }
         }
     }
-    Ok(Some(MuxPlan::Window { windows }))
+
+    let mut sessions: HashSet<&str> = HashSet::new();
+    for (index, plan) in plans.iter().enumerate() {
+        let Some(MuxPlan::Session {
+            name,
+            new_name,
+            exists,
+        }) = &plan.mux
+        else {
+            continue;
+        };
+        if name == new_name {
+            continue;
+        }
+        if !sessions.insert(new_name) {
+            found.push((
+                index,
+                format!("tmux session '{new_name}' would be the name of two worktrees"),
+            ));
+        } else if mux.session_exists(new_name)? && (*exists || !plan.resumed) {
+            found.push((index, format!("tmux session '{new_name}' already exists")));
+        }
+    }
+
+    let windows = |plan: &RenamePlan| match &plan.mux {
+        Some(MuxPlan::Window { windows }) => windows.clone(),
+        _ => Vec::new(),
+    };
+    // Nothing to ask tmux, which may not be running.
+    if plans.iter().all(|plan| windows(plan).is_empty()) {
+        for (index, problem) in found {
+            plans[index].problems.push(problem);
+        }
+        return Ok(());
+    }
+    if mux.supports_window_ownership() {
+        // What every window is called in the end, by its id.
+        let renamed: HashMap<String, String> = plans
+            .iter()
+            .flat_map(|plan| windows(plan))
+            .filter_map(|window| Some((window.id?, window.new_name)))
+            .collect();
+        // A name is taken only in the session the window is in.
+        let mut taken: HashMap<(String, String), HashSet<String>> = HashMap::new();
+        let mut sessions_of: HashMap<String, HashSet<String>> = HashMap::new();
+        for record in mux.window_ownership_records()? {
+            let name = renamed
+                .get(&record.window_id)
+                .cloned()
+                .unwrap_or(record.window_name);
+            taken
+                .entry((record.session_name.clone(), name))
+                .or_default()
+                .insert(record.window_id.clone());
+            sessions_of
+                .entry(record.window_id)
+                .or_default()
+                .insert(record.session_name);
+        }
+        for (index, plan) in plans.iter().enumerate() {
+            for window in windows(plan) {
+                let Some(id) = &window.id else { continue };
+                if window.name == window.new_name {
+                    continue;
+                }
+                let clash = sessions_of.get(id).into_iter().flatten().any(|session| {
+                    taken
+                        .get(&(session.clone(), window.new_name.clone()))
+                        .is_some_and(|ids| ids.len() > 1)
+                });
+                if clash {
+                    found.push((
+                        index,
+                        format!("tmux window '{}' already exists", window.new_name),
+                    ));
+                }
+            }
+        }
+    } else {
+        let ours: HashSet<String> = plans
+            .iter()
+            .flat_map(|plan| windows(plan))
+            .map(|window| window.name)
+            .collect();
+        for (index, plan) in plans.iter().enumerate() {
+            let renamed: Vec<WindowPlan> = windows(plan)
+                .into_iter()
+                .filter(|window| window.name != window.new_name)
+                .collect();
+            if renamed.is_empty() {
+                continue;
+            }
+            let names = window_names(context, plan.inner.parent_session.as_deref())?;
+            for window in renamed {
+                if names.contains(&window.new_name) && !ours.contains(&window.new_name) {
+                    found.push((
+                        index,
+                        format!("tmux window '{}' already exists", window.new_name),
+                    ));
+                }
+            }
+        }
+    }
+
+    for (index, problem) in found {
+        plans[index].problems.push(problem);
+    }
+    Ok(())
 }
 
 /// Carry out `plan`. An error means nothing was changed; a report with a
@@ -515,54 +725,26 @@ pub fn apply(
         rename_branch = plan.inner.rename_branch,
         "rename:starting"
     );
-    // The git helpers work in the current directory, which must not be the
-    // one that moves.
+    // The current directory must not be the one that moves.
     context.chdir_to_main_worktree()?;
-    let meta_handle = if plan.resumed {
-        &plan.new.handle
-    } else {
-        &plan.old.handle
+
+    adopt(&plan, context)?;
+
+    let mut steps = Steps {
+        branch: rename_branch(&plan)?,
+        ..Steps::default()
     };
 
-    // Mark the windows of an older workmux, so that they are found by token
-    // from now on.
-    if !plan.inner.adopt.is_empty() {
-        let token = git::ensure_worktree_window_token_in(meta_handle, None)?;
-        for (window_id, is_primary) in &plan.inner.adopt {
-            context
-                .mux
-                .set_window_ownership(window_id, &token, *is_primary)?;
-        }
-    }
-
-    let mut steps = Steps::default();
-    if let Some((old, new)) = &plan.inner.branch {
-        git::rename_branch(old, new)?;
-        info!(old, new, "rename:branch renamed");
-        steps.branch = Step::Done;
-    } else if plan.inner.rename_branch {
-        steps.branch = Step::Already;
-    }
-
-    if plan.resumed {
-        steps.worktree = Step::Already;
-        // Metadata left behind by a migration that stopped partway.
-        if git::worktree_meta_present(&plan.old.handle) {
-            steps.worktree = match git::migrate_worktree_meta(&plan.old.handle, &plan.new.handle) {
-                Ok(()) => Step::Done,
-                Err(error) => Step::failed(&error.context("Failed to migrate worktree metadata")),
-            };
-        }
+    if plan.inner.moved {
+        steps.worktree = settle_metadata(&plan);
     } else if plan.old.handle != plan.new.handle {
         if let Err((mut error, mut undone)) = move_worktree(&plan) {
-            if let Some((old, new)) = &plan.inner.branch {
-                match git::rename_branch(new, old) {
+            if steps.branch == Step::Done {
+                match undo_branch(&plan) {
                     Ok(()) => steps.branch = Step::Skipped,
                     Err(undo) => {
                         undone = false;
-                        error = error.context(format!(
-                            "Could not rename branch '{new}' back to '{old}': {undo:#}"
-                        ));
+                        error = error.context(format!("{undo:#}"));
                     }
                 }
             }
@@ -577,11 +759,6 @@ pub fn apply(
                 agents_migrated: 0,
             });
         }
-        info!(
-            from = %plan.old.path.display(),
-            to = %plan.new.path.display(),
-            "rename:worktree moved"
-        );
         steps.worktree = Step::Done;
     }
 
@@ -589,7 +766,7 @@ pub fn apply(
     steps.mux = rename_mux(&plan, context, &mut tmux_renamed);
     let mut agents_migrated = 0;
     steps.agent_state = migrate_state(&plan, &mut agents_migrated);
-    steps.hook = run_hooks(&plan, context, hook_output);
+    steps.hook = run_hooks(&plan, context, hook_output, &[]);
 
     Ok(RenameReport {
         plan,
@@ -599,30 +776,93 @@ pub fn apply(
     })
 }
 
+/// Mark the windows of an older workmux as the worktree's, so that they are
+/// found by token from now on.
+pub(crate) fn adopt(plan: &RenamePlan, context: &WorkflowContext) -> Result<()> {
+    if plan.inner.adopt.is_empty() {
+        return Ok(());
+    }
+    let token = git::ensure_worktree_window_token_in(
+        &plan.inner.meta_handle,
+        Some(plan.inner.repo.as_path()),
+    )?;
+    for (window_id, is_primary) in &plan.inner.adopt {
+        context
+            .mux
+            .set_window_ownership(window_id, &token, *is_primary)?;
+    }
+    Ok(())
+}
+
+/// Rename the branch. `Already` when it was asked for and has the name.
+pub(crate) fn rename_branch(plan: &RenamePlan) -> Result<Step> {
+    let Some((old, new)) = &plan.inner.branch else {
+        return Ok(if plan.inner.rename_branch {
+            Step::Already
+        } else {
+            Step::Skipped
+        });
+    };
+    git::rename_branch_in(old, new, Some(plan.inner.repo.as_path()))?;
+    info!(old, new, "rename:branch renamed");
+    Ok(Step::Done)
+}
+
+/// Give the branch its old name back.
+pub(crate) fn undo_branch(plan: &RenamePlan) -> Result<()> {
+    let Some((old, new)) = &plan.inner.branch else {
+        return Ok(());
+    };
+    git::rename_branch_in(new, old, Some(plan.inner.repo.as_path()))
+        .with_context(|| format!("Could not rename branch '{new}' back to '{old}'"))
+}
+
+/// The worktree of a resumed rename is where it belongs. Metadata that a
+/// migration left under the old handle follows it.
+pub(crate) fn settle_metadata(plan: &RenamePlan) -> Step {
+    let workdir = Some(plan.inner.repo.as_path());
+    let (old, new) = (&plan.old.handle, &plan.new.handle);
+    if old == new || !git::worktree_meta_present_in(old, workdir) {
+        return Step::Already;
+    }
+    match git::migrate_worktree_meta_in(old, new, workdir) {
+        Ok(()) => Step::Done,
+        Err(error) => Step::failed(&error.context("Failed to migrate worktree metadata")),
+    }
+}
+
 /// Move the metadata and the directory. On failure, the error and whether
 /// the metadata was put back.
-fn move_worktree(plan: &RenamePlan) -> Result<(), (anyhow::Error, bool)> {
+pub(crate) fn move_worktree(plan: &RenamePlan) -> Result<(), (anyhow::Error, bool)> {
+    let workdir = Some(plan.inner.repo.as_path());
     let (old, new) = (&plan.old.handle, &plan.new.handle);
-    // Set before the metadata moves, so that it moves with it.
-    let moved = git::set_worktree_meta_in(old, RENAMED_FROM, old, None)
-        .and_then(|()| match &plan.old.branch {
-            Some(branch) => git::set_worktree_meta_in(old, RENAMED_FROM_BRANCH, branch, None),
-            None => unset_meta(old, RENAMED_FROM_BRANCH),
-        })
-        .and_then(|()| git::migrate_worktree_meta(old, new))
+    let mark = || -> Result<()> {
+        if !plan.inner.marks_origin {
+            return Ok(());
+        }
+        // Set before the metadata moves, so that it moves with it.
+        git::set_worktree_meta_in(old, RENAMED_FROM, old, workdir)?;
+        match &plan.old.branch {
+            Some(branch) => git::set_worktree_meta_in(old, RENAMED_FROM_BRANCH, branch, workdir),
+            None => git::unset_worktree_meta_in(old, RENAMED_FROM_BRANCH, workdir),
+        }
+    };
+    let moved = mark()
+        .and_then(|()| git::migrate_worktree_meta_in(old, new, workdir))
         .context("Failed to migrate worktree metadata")
         .and_then(|()| {
-            git::move_worktree(&plan.old.path, &plan.new.path)
+            git::move_worktree_in(&plan.old.path, &plan.new.path, workdir)
                 .context("Failed to move worktree (is the directory in use?)")
         });
     let Err(error) = moved else {
+        info!(
+            from = %plan.old.path.display(),
+            to = %plan.new.path.display(),
+            "rename:worktree moved"
+        );
         return Ok(());
     };
-    // Copies back whatever part of the metadata was copied over.
-    match git::migrate_worktree_meta(new, old)
-        .and_then(|()| unset_meta(old, RENAMED_FROM))
-        .and_then(|()| unset_meta(old, RENAMED_FROM_BRANCH))
-    {
+    match restore_metadata(plan) {
         Ok(()) => Err((error, true)),
         Err(undo) => Err((
             error.context(format!("Could not restore the worktree metadata: {undo:#}")),
@@ -631,18 +871,31 @@ fn move_worktree(plan: &RenamePlan) -> Result<(), (anyhow::Error, bool)> {
     }
 }
 
-fn unset_meta(handle: &str, key: &str) -> Result<()> {
-    git::unset_worktree_meta_in(handle, key, None)
+/// Copy back whatever part of the metadata was copied over.
+fn restore_metadata(plan: &RenamePlan) -> Result<()> {
+    let workdir = Some(plan.inner.repo.as_path());
+    let old = &plan.old.handle;
+    git::migrate_worktree_meta_in(&plan.new.handle, old, workdir)?;
+    if plan.inner.marks_origin {
+        git::unset_worktree_meta_in(old, RENAMED_FROM, workdir)?;
+        git::unset_worktree_meta_in(old, RENAMED_FROM_BRANCH, workdir)?;
+    }
+    Ok(())
 }
 
 /// Rename the tmux windows or session, and the stored target name.
-fn rename_mux(plan: &RenamePlan, context: &WorkflowContext, renamed: &mut usize) -> Step {
+pub(crate) fn rename_mux(
+    plan: &RenamePlan,
+    context: &WorkflowContext,
+    renamed: &mut usize,
+) -> Step {
     let mut errors = Vec::new();
     let mut done = false;
     let mut already = false;
 
     if let Some((key, value)) = &plan.inner.target_meta {
-        match git::set_worktree_meta_in(&plan.new.handle, key, value, None) {
+        let workdir = Some(plan.inner.repo.as_path());
+        match git::set_worktree_meta_in(&plan.new.handle, key, value, workdir) {
             Ok(()) => done = true,
             Err(error) => errors.push(format!("{error:#}")),
         }
@@ -707,7 +960,7 @@ fn rename_mux(plan: &RenamePlan, context: &WorkflowContext, renamed: &mut usize)
 }
 
 /// Point agent state and sandbox container markers at the new path.
-fn migrate_state(plan: &RenamePlan, migrated: &mut usize) -> Step {
+pub(crate) fn migrate_state(plan: &RenamePlan, migrated: &mut usize) -> Step {
     if plan.old.handle == plan.new.handle {
         return Step::Skipped;
     }
@@ -739,8 +992,14 @@ fn migrate_state(plan: &RenamePlan, migrated: &mut usize) -> Step {
     }
 }
 
-/// Run the `post_rename` hooks in the new directory.
-fn run_hooks(plan: &RenamePlan, context: &WorkflowContext, output: ShellOutput) -> Step {
+/// Run the `post_rename` hooks in the new directory. `extra_env` is what a
+/// stack adds for its members.
+pub(crate) fn run_hooks(
+    plan: &RenamePlan,
+    context: &WorkflowContext,
+    output: ShellOutput,
+    extra_env: &[(String, String)],
+) -> Step {
     let Some(hooks) = context
         .config
         .post_rename
@@ -766,6 +1025,14 @@ fn run_hooks(plan: &RenamePlan, context: &WorkflowContext, output: ShellOutput) 
         ),
         ("WM_PROJECT_ROOT", project_root.as_ref()),
     ];
+    let env: Vec<(&str, &str)> = env
+        .into_iter()
+        .chain(
+            extra_env
+                .iter()
+                .map(|(key, value)| (key.as_str(), value.as_str())),
+        )
+        .collect();
     info!(count = hooks.len(), "rename:running post_rename hooks");
     for command in hooks {
         if let Err(error) = cmd::shell_command_with_env_mode(
@@ -852,6 +1119,7 @@ mod tests {
         let names = |handle: &str| Names {
             handle: handle.to_string(),
             path: PathBuf::from(format!("/wt/{handle}")),
+            dir: None,
             branch: Some(handle.to_string()),
         };
         let report = RenameReport {

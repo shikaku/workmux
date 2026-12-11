@@ -811,6 +811,10 @@ impl Multiplexer for RexBackend {
         Ok(())
     }
 
+    fn supports_rename(&self) -> bool {
+        true
+    }
+
     fn rename_window(&self, old_full_name: &str, new_full_name: &str) -> Result<()> {
         let snapshot = self.snapshot()?;
         self.set_window_label(snapshot.require_window(old_full_name)?, new_full_name)
