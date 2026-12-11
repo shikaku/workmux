@@ -1,4 +1,4 @@
-use anyhow::{Context, Result, anyhow};
+use anyhow::{Context, Result, anyhow, bail};
 use std::path::{Path, PathBuf};
 
 use crate::cmd::Cmd;
@@ -103,77 +103,132 @@ pub fn create_worktree_in(
 /// `.git` pointer. Note: the admin dir itself (`.git/worktrees/<basename>/`)
 /// keeps its original basename; workmux does not rely on that path shape.
 pub fn move_worktree(old_path: &Path, new_path: &Path) -> Result<()> {
+    move_worktree_in(old_path, new_path, None)
+}
+
+/// `move_worktree` in the repository at `workdir`.
+pub fn move_worktree_in(old_path: &Path, new_path: &Path, workdir: Option<&Path>) -> Result<()> {
     let old = old_path
         .to_str()
         .ok_or_else(|| anyhow!("Invalid old worktree path"))?;
     let new = new_path
         .to_str()
         .ok_or_else(|| anyhow!("Invalid new worktree path"))?;
-    Cmd::new("git")
+    git_in(workdir)
         .args(&["worktree", "move", old, new])
         .run()
         .with_context(|| format!("Failed to move worktree {} -> {}", old, new))?;
     Ok(())
 }
 
+fn git_in(workdir: Option<&Path>) -> Cmd<'_> {
+    match workdir {
+        Some(path) => Cmd::new("git").workdir(path),
+        None => Cmd::new("git"),
+    }
+}
+
+/// The `workmux.worktree.<handle>.*` entries of git config, as key suffix and
+/// value. A config that cannot be read is an error; a handle without entries
+/// is not.
+fn worktree_meta_entries(handle: &str, workdir: Option<&Path>) -> Result<Vec<(String, String)>> {
+    let section = format!("workmux.worktree.{handle}.");
+    // `--get-regexp` fails the same way for "nothing matches" and for a config
+    // it cannot read; the whole list does not.
+    let output = git_in(workdir)
+        .args(&["config", "--local", "--list", "-z"])
+        .run()
+        .context("Failed to read worktree metadata")?;
+    let output = String::from_utf8_lossy(&output.stdout);
+    Ok(output
+        .split('\0')
+        .filter_map(|entry| {
+            let (key, value) = entry.split_once('\n').unwrap_or((entry, ""));
+            let suffix = key.strip_prefix(&section)?;
+            // A longer handle that starts with this one and a dot.
+            (!suffix.contains('.')).then(|| (suffix.to_string(), value.to_string()))
+        })
+        .collect())
+}
+
 /// Migrate all `workmux.worktree.<old_handle>.*` config entries to
 /// `workmux.worktree.<new_handle>.*`, then remove the old section.
 pub fn migrate_worktree_meta(old_handle: &str, new_handle: &str) -> Result<()> {
+    migrate_worktree_meta_in(old_handle, new_handle, None)
+}
+
+/// `migrate_worktree_meta` in the repository at `workdir`. Running it again
+/// after it stopped halfway finishes it.
+pub fn migrate_worktree_meta_in(
+    old_handle: &str,
+    new_handle: &str,
+    workdir: Option<&Path>,
+) -> Result<()> {
     if old_handle == new_handle {
         return Ok(());
     }
-    let old_section = format!("workmux.worktree.{}", old_handle);
-    let regex_pattern = format!(r"^{}\.", regex::escape(&old_section));
-    let output = Cmd::new("git")
-        .args(&["config", "--local", "--get-regexp", &regex_pattern])
-        .run_and_capture_stdout()
-        .unwrap_or_default();
-
-    for line in output.lines() {
-        let Some((key, value)) = line.split_once(' ') else {
-            continue;
-        };
-        let key = key.trim();
-        let value = value.trim();
-        let Some(suffix) = key.strip_prefix(&format!("{}.", old_section)) else {
-            continue;
-        };
-        let new_key = format!("workmux.worktree.{}.{}", new_handle, suffix);
-        Cmd::new("git")
+    let entries = worktree_meta_entries(old_handle, workdir)?;
+    if entries.is_empty() {
+        return Ok(());
+    }
+    for (suffix, value) in &entries {
+        let new_key = format!("workmux.worktree.{new_handle}.{suffix}");
+        git_in(workdir)
             .args(&["config", "--local", &new_key, value])
             .run()
             .with_context(|| format!("Failed to set {}", new_key))?;
     }
-
-    // Remove the old section (ignore "no such section" errors).
-    let _ = Cmd::new("git")
+    let old_section = format!("workmux.worktree.{old_handle}");
+    git_in(workdir)
         .args(&["config", "--local", "--remove-section", &old_section])
-        .run();
-
+        .run()
+        .with_context(|| format!("Failed to remove the metadata of '{old_handle}'"))?;
     Ok(())
 }
 
 /// Whether git config holds any `workmux.worktree.<handle>.*` entry.
 pub fn worktree_meta_present(handle: &str) -> bool {
-    let section = format!("workmux.worktree.{handle}");
-    let pattern = format!(r"^{}\.", regex::escape(&section));
-    Cmd::new("git")
-        .args(&["config", "--local", "--get-regexp", &pattern])
-        .run_and_capture_stdout()
-        .is_ok_and(|output| !output.is_empty())
+    worktree_meta_present_in(handle, None)
+}
+
+/// `worktree_meta_present` in the repository at `workdir`.
+pub fn worktree_meta_present_in(handle: &str, workdir: Option<&Path>) -> bool {
+    worktree_meta_entries(handle, workdir).is_ok_and(|entries| !entries.is_empty())
+}
+
+/// Remove one `workmux.worktree.<handle>.<key>` entry. A missing one is fine.
+pub fn unset_worktree_meta_in(handle: &str, key: &str, workdir: Option<&Path>) -> Result<()> {
+    let key = format!("workmux.worktree.{handle}.{key}");
+    git_in(workdir)
+        .args(&["config", "--local", "--unset-all", &key])
+        .run_as_check()
+        .map(|_| ())
 }
 
 /// Why `git worktree move` would refuse to move the worktree at `path`, if it
 /// would: a lock, or submodules.
 pub fn worktree_move_blocker(path: &Path) -> Result<Option<String>> {
-    let output = Cmd::new("git")
+    worktree_move_blocker_in(path, None)
+}
+
+/// `worktree_move_blocker` in the repository at `workdir`. git may spell the
+/// path differently (a symlink on the way), so paths are compared resolved;
+/// a worktree git does not list is an error, not "no lock".
+pub fn worktree_move_blocker_in(path: &Path, workdir: Option<&Path>) -> Result<Option<String>> {
+    let output = git_in(workdir)
         .args(&["worktree", "list", "--porcelain"])
         .run_and_capture_stdout()?;
+    let wanted = crate::util::canon_or_self(path);
+    let mut listed = false;
     for block in output.trim().split("\n\n") {
         let mut lines = block.lines();
-        if lines.next().and_then(|line| line.strip_prefix("worktree ")) != path.to_str() {
+        let Some(registered) = lines.next().and_then(|line| line.strip_prefix("worktree ")) else {
+            continue;
+        };
+        if crate::util::canon_or_self(Path::new(registered)) != wanted {
             continue;
         }
+        listed = true;
         if let Some(line) = lines.find(|line| *line == "locked" || line.starts_with("locked ")) {
             let reason = line["locked".len()..].trim();
             return Ok(Some(if reason.is_empty() {
@@ -182,6 +237,9 @@ pub fn worktree_move_blocker(path: &Path) -> Result<Option<String>> {
                 format!("the worktree is locked: {reason}")
             }));
         }
+    }
+    if !listed {
+        bail!("git does not list a worktree at '{}'", path.display());
     }
     let staged = Cmd::new("git")
         .workdir(path)
