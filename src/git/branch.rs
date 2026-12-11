@@ -261,6 +261,7 @@ pub fn list_local_branches_in(workdir: Option<&Path>) -> Result<Vec<String>> {
 /// Git automatically migrates `branch.<old>.*` config (including
 /// `branch.<old>.workmux-base`) to `branch.<new>.*`, so we don't need to
 /// touch branch-base metadata manually.
+#[allow(dead_code)]
 pub fn rename_branch(old: &str, new: &str) -> Result<()> {
     rename_branch_in(old, new, None)
 }

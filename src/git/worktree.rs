@@ -102,6 +102,7 @@ pub fn create_worktree_in(
 /// Git updates the worktree admin dir's `gitdir` file and the worktree's
 /// `.git` pointer. Note: the admin dir itself (`.git/worktrees/<basename>/`)
 /// keeps its original basename; workmux does not rely on that path shape.
+#[allow(dead_code)]
 pub fn move_worktree(old_path: &Path, new_path: &Path) -> Result<()> {
     move_worktree_in(old_path, new_path, None)
 }
@@ -153,6 +154,7 @@ fn worktree_meta_entries(handle: &str, workdir: Option<&Path>) -> Result<Vec<(St
 
 /// Migrate all `workmux.worktree.<old_handle>.*` config entries to
 /// `workmux.worktree.<new_handle>.*`, then remove the old section.
+#[allow(dead_code)]
 pub fn migrate_worktree_meta(old_handle: &str, new_handle: &str) -> Result<()> {
     migrate_worktree_meta_in(old_handle, new_handle, None)
 }

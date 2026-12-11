@@ -1,87 +1,124 @@
-//! Renaming a whole stack: everything is checked before anything is renamed,
-//! and a failure takes back what was renamed already.
+//! Renaming a whole stack.
+//!
+//! Every member is planned and checked before anything changes, with the
+//! parts the rename of one worktree is made of (`workflow::rename`). Then:
+//!
+//! 1. the intent goes into the stack's record (`journal`);
+//! 2. every member is moved: branch, metadata, directory. A failure here
+//!    takes the moves back, and if that works nothing was renamed;
+//! 3. windows or sessions, agent state and `post_rename` hooks follow, for
+//!    all members. A failure here stays: the record keeps the intent, the
+//!    exit code says so, and running the same command again goes on from
+//!    wherever each member is. It never goes back.
 
 use std::path::{Path, PathBuf};
 
 use anyhow::{Context, Result, anyhow, bail};
+use serde::Serialize;
 
 use super::add::target_name;
-use super::record::{StackMemberRecord, StackRecord};
-use super::scope::handle_of;
+use super::config::env_key;
+use super::journal::{PendingMember, PendingNames, PendingRename, Place};
+use super::record::{META_KEY, StackMemberRecord, StackRecord};
+use super::scope::{handle_of, outside_stacks, same_path};
+use crate::agent_error::{AgentError, AgentErrorKind};
+use crate::cmd::ShellOutput;
 use crate::config::MuxMode;
-use crate::multiplexer::WindowTarget;
-use crate::multiplexer::util::prefixed;
-use crate::state::StateStore;
 use crate::util::canon_or_self;
 use crate::workflow::WorkflowContext;
-use crate::workflow::rename::{duplicate_name_regex, remap_duplicate_name};
+use crate::workflow::rename::{self as workflow, Names, RenamePlan, RenameReport, Step, Steps};
 use crate::{git, naming};
 
-/// What becomes of one worktree.
-struct Step {
-    context: WorkflowContext,
-    /// Position in the record.
-    index: usize,
-    name: String,
-    old_handle: String,
-    new_handle: String,
-    old_path: PathBuf,
-    new_path: PathBuf,
-    /// Directory of the member's project inside the worktree.
-    rel_dir: PathBuf,
-    /// Set when the branch is renamed too.
-    branches: Option<(String, String)>,
-    target: Option<TargetStep>,
+pub struct Request<'a> {
+    pub new_name: &'a str,
+    pub rename_branch: bool,
+    pub dry_run: bool,
+    pub json: bool,
 }
 
-/// What becomes of a worktree's window or session. One that was opened with a
-/// name of its own keeps it.
-struct TargetStep {
-    mode: MuxMode,
-    new_name: String,
-    /// The name is in the worktree's metadata.
-    stored: bool,
-    old_full: String,
-    new_full: String,
-    parent_session: Option<String>,
-    windows: Vec<WindowTarget>,
+/// The stack that `workmux rename old_name ...` run in `cwd` is about, and
+/// the name of the member it names. A stack whose rename is not finished is
+/// also found by what a member was called before.
+pub fn find(old_name: &str, cwd: &Path) -> Result<Option<(StackRecord, String)>> {
+    if let Some((record, member)) = super::find(old_name, cwd)? {
+        return Ok(Some((record, member.name)));
+    }
+    // A worktree that has the name now is the one that is meant.
+    if outside_stacks() || git::find_worktree_in(old_name, Some(cwd)).is_ok() {
+        return Ok(None);
+    }
+    let Ok(repository) = git::get_main_worktree_root_in(Some(cwd)) else {
+        return Ok(None);
+    };
+    let here = |names: &PendingNames| {
+        git::get_main_worktree_root_in(Some(&names.worktree))
+            .is_ok_and(|root| same_path(&root, &repository))
+    };
+    for record in StackRecord::load_all()? {
+        let named = record.rename.as_ref().and_then(|pending| {
+            pending.members.iter().find(|entry| {
+                (entry.old.handle == old_name || entry.old.branch.as_deref() == Some(old_name))
+                    && entry.present().is_some_and(here)
+            })
+        });
+        if let Some(name) = named.map(|entry| entry.name.clone()) {
+            return Ok(Some((record, name)));
+        }
+    }
+    Ok(None)
 }
 
 /// Rename the worktrees of the stack so that the main one is called
-/// `new_name`. The others keep their suffixes.
-pub fn run(mut record: StackRecord, new_name: &str, rename_branch: bool) -> Result<()> {
-    let cwd = std::env::current_dir().ok();
-    let steps = plan(&record, new_name, rename_branch)?;
+/// `request.new_name`, or finish a rename that an earlier run left. The
+/// others keep their suffixes. `named` is the member the command named: the
+/// JSON output is about it first.
+pub fn run(record: StackRecord, named: &str, request: &Request) -> Result<()> {
+    let cwd = std::env::current_dir().ok().map(|dir| canon_or_self(&dir));
+    let mut rename = Rename::plan(record, named, request)?;
 
-    let original = record.clone();
-    record.rename_absent_main(new_name)?;
-    for (index, step) in steps.iter().enumerate() {
-        let renamed = step.apply().and_then(|()| {
-            record.renamed(step);
-            record.store()
-        });
-        if let Err(error) = renamed {
-            let error = error.context(format!("Failed to rename stack member '{}'", step.name));
-            return Err(roll_back(original, &steps[..=index], error));
+    let problems = rename.all_problems();
+    if request.dry_run {
+        rename.print_plan(request.json)?;
+        if !problems.is_empty() {
+            bail!("Cannot rename the stack:\n  {}", problems.join("\n  "));
         }
+        return Ok(());
     }
-
-    for step in &steps {
-        step.report();
-        step.rename_target();
-        step.migrate_state();
-    }
-    if steps
-        .iter()
-        .any(|step| step.moves() && step.has_open_target())
-    {
-        println!(
-            "\nPrograms running in these worktrees keep the old path: restart agents and servers."
+    if !problems.is_empty() {
+        if request.json {
+            rename.print_plan(true)?;
+        }
+        if rename.resumed {
+            return Err(AgentError::error(
+                AgentErrorKind::RenameIncomplete,
+                format!(
+                    "Cannot finish the rename of the stack to '{}':\n  {}",
+                    rename.new_main,
+                    problems.join("\n  ")
+                ),
+            ));
+        }
+        bail!(
+            "Cannot rename the stack, nothing was renamed:\n  {}",
+            problems.join("\n  ")
         );
     }
-    let moved = steps.iter().find_map(|step| {
-        let rest = cwd.as_ref()?.strip_prefix(&step.old_path).ok()?;
-        step.moves().then(|| step.new_path.join(rest))
+
+    // Hook output must not mix with the JSON on stdout.
+    let hook_output = if request.json {
+        ShellOutput::RedirectToStderr
+    } else {
+        ShellOutput::Inherit
+    };
+    rename.apply(hook_output)?;
+    rename.print_report(request.json)?;
+
+    let moved = rename.members.iter().find_map(|member| {
+        let rest = cwd
+            .as_ref()?
+            .strip_prefix(canon_parent(&member.plan.old.path))
+            .ok()?;
+        (member.steps.worktree == Step::Done).then(|| member.plan.new.path.join(rest))
     });
     if let Some(dir) = moved {
         eprintln!(
@@ -89,395 +126,900 @@ pub fn run(mut record: StackRecord, new_name: &str, rename_branch: bool) -> Resu
             dir.display()
         );
     }
-    Ok(())
+
+    let failures = rename.failures();
+    if failures.is_empty() {
+        return Ok(());
+    }
+    let failed: Vec<String> = failures
+        .iter()
+        .map(|(member, step, _)| format!("{member}: {step}"))
+        .collect();
+    Err(AgentError::error(
+        AgentErrorKind::RenameIncomplete,
+        format!(
+            "The stack was renamed to '{}' only in part (failed: {}). Run {} again to finish.",
+            rename.new_main,
+            failed.join(", "),
+            rename.command(),
+        ),
+    ))
 }
 
-/// Check everything that can be checked, and report all the problems at once.
-fn plan(record: &StackRecord, new_name: &str, rename_branch: bool) -> Result<Vec<Step>> {
-    let new_main = naming::derive_target_name(new_name)?;
-    let mut steps: Vec<Step> = Vec::new();
-    let mut errors = Vec::new();
-    for member in record.live_members() {
-        match Step::new(record, member, new_name, &new_main, rename_branch) {
-            Ok(step) => steps.push(step),
-            Err(error) => errors.push(format!("{}: {error:#}", member.name)),
-        }
+/// A path whose last part may not exist any more, with the rest resolved.
+fn canon_parent(path: &Path) -> PathBuf {
+    match (path.parent(), path.file_name()) {
+        (Some(parent), Some(name)) => canon_or_self(parent).join(name),
+        _ => path.to_path_buf(),
     }
-    steps.retain(|step| step.moves() || step.branches.is_some());
-    if errors.is_empty() && steps.is_empty() {
-        bail!("Nothing to rename: the stack is called '{new_main}' already");
-    }
-    for (index, step) in steps.iter().enumerate() {
-        if let Err(error) = step.check(&steps) {
-            errors.push(format!("{}: {error:#}", step.name));
-        }
-        if let Some(other) = steps[..index]
-            .iter()
-            .find(|other| other.new_path == step.new_path)
-        {
-            errors.push(format!(
-                "{}: '{}' is the new path of '{}' too",
-                step.name,
-                step.new_path.display(),
-                other.name
-            ));
-        }
-    }
-    if !errors.is_empty() {
-        bail!(
-            "Cannot rename the stack, nothing was renamed:\n  {}",
-            errors.join("\n  ")
-        );
-    }
-    Ok(steps)
 }
 
-/// Give the worktrees in `steps` their old names back and add to `error` what
-/// could not be. The record says what each is called in the end.
-fn roll_back(original: StackRecord, steps: &[Step], error: anyhow::Error) -> anyhow::Error {
-    let mut error = error.context("The stack was not renamed");
-    let mut record = original;
-    for step in steps.iter().rev() {
-        if let Err(undo) = step.undo() {
-            let path = if step.moves() && step.new_path.exists() {
-                record.renamed(step);
-                &step.new_path
-            } else {
-                &step.old_path
-            };
-            error = error.context(format!(
-                "Could not take back the renaming of stack member '{}', which is now at '{}': \
-                 {undo:#}",
-                step.name,
-                path.display()
-            ));
-        }
-    }
-    if let Err(store) = record.store() {
-        error = error.context(format!("Could not restore the stack's record: {store:#}"));
-    }
-    error
+/// One worktree of the stack in the rename.
+struct Member {
+    name: String,
+    main: bool,
+    /// Position in the record.
+    index: usize,
+    context: WorkflowContext,
+    plan: RenamePlan,
+    /// Names of the window or session, without the prefix.
+    targets: (String, String),
+    /// What the member's handle adds to the main worktree's.
+    suffix: String,
+    /// Its hooks ran through in an earlier run.
+    hooks_done: bool,
+    steps: Steps,
+    tmux_renamed: usize,
+    agents_migrated: usize,
 }
 
-impl Step {
-    fn new(
+impl Member {
+    fn moves(&self) -> bool {
+        self.plan.old.handle != self.plan.new.handle
+    }
+
+    /// The directory or the branch gets a new name: what the hooks are for.
+    fn renames(&self) -> bool {
+        self.moves() || self.plan.old.branch != self.plan.new.branch
+    }
+
+    fn changes(&self) -> bool {
+        self.renames() || self.targets.0 != self.targets.1
+    }
+
+    fn repository(&self) -> String {
+        handle_of(&self.context.main_worktree_root).unwrap_or_default()
+    }
+
+    /// A member of a stack that is renamed for the first time.
+    fn fresh(
         record: &StackRecord,
         member: &StackMemberRecord,
-        new_name: &str,
+        request: &Request,
         new_main: &str,
-        rename_branch: bool,
     ) -> Result<Self> {
         let context = member.context(None, None)?;
+        refuse_jj(&context)?;
         let old_path = canon_or_self(&member.worktree);
         let old_handle = handle_of(&old_path)?;
-        let new_handle =
-            naming::derive_target_name(&format!("{new_name}{}", record.suffix(member)))?;
-        let branches = if rename_branch {
-            let branch =
-                git::worktree_branch_in(&old_path, &context.execution_dir)?.ok_or_else(|| {
-                    anyhow!("no branch is checked out, so --branch has none to rename")
-                })?;
-            (branch != new_handle).then(|| (branch, new_handle.clone()))
+        let suffix = record.suffix(member).to_string();
+        let new_handle = naming::derive_target_name(&format!("{}{suffix}", request.new_name))?;
+        let branch = checked_out(&old_path, &context)?;
+        let branch_rename = match (&branch, request.rename_branch) {
+            (None, true) => bail!("no branch is checked out, so --branch has none to rename"),
+            (Some(branch), true) if *branch != new_handle => {
+                Some((branch.clone(), new_handle.clone()))
+            }
+            _ => None,
+        };
+        let new_branch = if request.rename_branch {
+            Some(new_handle.clone())
         } else {
-            None
+            branch.clone()
         };
         let rel_dir = canon_or_self(&member.dir)
             .strip_prefix(&old_path)
             .map(Path::to_path_buf)
             .unwrap_or_default();
-        let target = TargetStep::new(record, member, &context, new_main, &old_path)?;
+        let new_path = old_path.with_file_name(&new_handle);
+        let targets = targets(record, member, new_main);
+        let subject = workflow::Subject {
+            old: Names {
+                dir: Some(old_path.join(&rel_dir)),
+                handle: old_handle.clone(),
+                path: old_path,
+                branch,
+            },
+            new: Names {
+                dir: Some(new_path.join(&rel_dir)),
+                handle: new_handle,
+                path: new_path,
+                branch: new_branch,
+            },
+            resumed: false,
+            moved: false,
+            meta_handle: old_handle,
+            rename_branch: request.rename_branch,
+            branch: branch_rename,
+            targets: Some(targets.clone()),
+            marks_origin: false,
+            own_stack: Some(record.id.clone()),
+        };
         Ok(Self {
-            index: record
-                .members
-                .iter()
-                .position(|other| other.worktree == member.worktree)
-                .context("The member is not in the record")?,
             name: member.name.clone(),
-            new_path: old_path.with_file_name(&new_handle),
+            main: member.is_main(),
+            index: record.index_of(member)?,
+            plan: workflow::build(subject, &context)?,
             context,
-            old_handle,
-            new_handle,
-            old_path,
-            rel_dir,
-            branches,
-            target,
+            targets,
+            suffix,
+            hooks_done: false,
+            steps: Steps::default(),
+            tmux_renamed: 0,
+            agents_migrated: 0,
         })
     }
 
-    fn moves(&self) -> bool {
-        self.old_handle != self.new_handle
-    }
-
-    fn check(&self, steps: &[Step]) -> Result<()> {
-        let workdir = Some(self.context.execution_dir.as_path());
-        if self.moves() {
-            if self.new_path.exists() {
-                bail!("'{}' already exists", self.new_path.display());
-            }
-            if let Ok((path, _)) = git::find_worktree_in(&self.new_handle, workdir)
-                && canon_or_self(&path) != self.old_path
-            {
-                bail!("a worktree named '{}' already exists", self.new_handle);
-            }
-        }
-        if let Some((_, new)) = &self.branches
-            && git::local_branch_exists_in(new, workdir)?
-        {
-            bail!("branch '{new}' already exists");
-        }
-        match &self.target {
-            Some(target) => target.check(&self.context, steps),
-            None => Ok(()),
-        }
-    }
-
-    /// Rename the directory, the metadata and the branch. The git helpers work
-    /// in the current directory, which must not be the one that moves.
-    fn apply(&self) -> Result<()> {
-        self.context.chdir_to_main_worktree()?;
-        if self.moves() {
-            git::migrate_worktree_meta(&self.old_handle, &self.new_handle)
-                .context("Failed to migrate worktree metadata")?;
-            git::move_worktree(&self.old_path, &self.new_path)
-                .context("Failed to move worktree (is the directory in use?)")?;
-        }
-        if let Some((old, new)) = &self.branches {
-            git::rename_branch(old, new)?;
-        }
-        Ok(())
-    }
-
-    /// Take back whatever `apply` got done.
-    fn undo(&self) -> Result<()> {
-        self.context.chdir_to_main_worktree()?;
-        if let Some((old, new)) = &self.branches
-            && !git::local_branch_exists_in(old, None)?
-        {
-            git::rename_branch(new, old)?;
-        }
-        if self.moves() {
-            if !self.old_path.exists() {
-                git::move_worktree(&self.new_path, &self.old_path)?;
-            }
-            git::migrate_worktree_meta(&self.new_handle, &self.old_handle)?;
-        }
-        Ok(())
-    }
-
-    fn has_open_target(&self) -> bool {
-        match &self.target {
-            Some(target) if target.mode == MuxMode::Session => self
-                .context
-                .mux
-                .session_exists(&target.new_full)
-                .unwrap_or(false),
-            Some(target) => !target.windows.is_empty(),
-            None => false,
-        }
-    }
-
-    fn report(&self) {
-        let repo = handle_of(&self.context.main_worktree_root).unwrap_or_default();
-        if self.moves() {
-            println!(
-                "✓ Renamed {repo}/{} -> {} (stack member '{}')",
-                self.old_handle, self.new_handle, self.name
-            );
-        }
-        if let Some((old, new)) = &self.branches {
-            println!("✓ Renamed branch '{old}' -> '{new}' in {repo}");
-        }
-    }
-
-    /// Rename the windows or the session. The worktree is renamed by now, so a
-    /// failure is only reported.
-    fn rename_target(&self) {
-        if let Some(target) = &self.target
-            && let Err(error) = target.rename(&self.context, &self.new_handle, &self.new_path)
-        {
-            eprintln!(
-                "workmux: could not rename the window of stack member '{}': {error:#}",
-                self.name
-            );
-        }
-    }
-
-    /// Point the state of the worktree's agents at its new path.
-    fn migrate_state(&self) {
-        if !self.moves() {
-            return;
-        }
-        // A window that keeps its name is in no need of a new one.
-        let (old_full, new_full) = match &self.target {
-            Some(target) => (target.old_full.as_str(), target.new_full.as_str()),
-            None => (self.old_handle.as_str(), self.new_handle.as_str()),
+    /// A member of a rename that an earlier run left: its names are in the
+    /// record, where it is now is looked up. `None` for a member whose
+    /// worktree is at neither path any more, which the rename goes on
+    /// without.
+    fn resumed(
+        record: &StackRecord,
+        pending: &PendingRename,
+        entry: &PendingMember,
+    ) -> Result<Option<Self>> {
+        let Some(present) = entry.present() else {
+            return Ok(None);
         };
-        let migrated = StateStore::new().and_then(|store| {
-            store.migrate_worktree_paths(&self.old_path, &self.new_path, old_full, new_full)?;
-            store.migrate_container_handle(
-                &self.old_handle,
-                &self.new_handle,
-                &self.old_path,
-                &self.new_path,
-            )
-        });
-        if let Err(error) = migrated {
-            eprintln!(
-                "workmux: could not update the agent state of stack member '{}': {error:#}",
-                self.name
-            );
+        let member = record
+            .members
+            .iter()
+            .find(|member| member.name == entry.name)
+            .with_context(|| format!("'{}' is not in the stack's record", entry.name))?;
+        let context = member.context(None, None)?;
+        let points_here = |handle: &str| {
+            git::get_worktree_meta_in(handle, META_KEY, Some(&present.worktree)).as_deref()
+                == Some(record.id.as_str())
+        };
+        let (meta_old, meta_new) = (
+            points_here(&entry.old.handle),
+            points_here(&entry.new.handle),
+        );
+        let moved = if !entry.moves() {
+            true
+        } else if entry.old.worktree.exists() && entry.new.worktree.exists() {
+            // Something else took one of the paths: the metadata tells.
+            meta_new && !meta_old
+        } else {
+            entry.new.worktree.exists()
+        };
+        let now = checked_out(&present.worktree, &context)?;
+        let branch_rename = match (&entry.new.branch, now) {
+            (Some(wanted), Some(now)) if pending.rename_branch && *wanted != now => {
+                Some((now, wanted.clone()))
+            }
+            _ => None,
+        };
+        let names = |names: &PendingNames| Names {
+            handle: names.handle.clone(),
+            path: names.worktree.clone(),
+            dir: Some(names.dir.clone()),
+            branch: names.branch.clone(),
+        };
+        let targets = (entry.old.target.clone(), entry.new.target.clone());
+        let subject = workflow::Subject {
+            old: names(&entry.old),
+            new: names(&entry.new),
+            resumed: true,
+            moved,
+            meta_handle: if meta_old {
+                entry.old.handle.clone()
+            } else {
+                entry.new.handle.clone()
+            },
+            rename_branch: pending.rename_branch,
+            branch: branch_rename,
+            targets: Some(targets.clone()),
+            marks_origin: false,
+            own_stack: Some(record.id.clone()),
+        };
+        Ok(Some(Self {
+            name: entry.name.clone(),
+            main: member.is_main(),
+            index: record.index_of(member)?,
+            plan: workflow::build(subject, &context)?,
+            context,
+            targets,
+            suffix: member.suffix.clone().unwrap_or_default(),
+            hooks_done: entry.hooks_done,
+            steps: Steps::default(),
+            tmux_renamed: 0,
+            agents_migrated: 0,
+        }))
+    }
+
+    fn journal(&self) -> PendingMember {
+        let names = |names: &Names, target: &str| PendingNames {
+            handle: names.handle.clone(),
+            worktree: names.path.clone(),
+            dir: names.dir.clone().unwrap_or_else(|| names.path.clone()),
+            branch: names.branch.clone(),
+            target: target.to_string(),
+        };
+        PendingMember {
+            name: self.name.clone(),
+            old: names(&self.plan.old, &self.targets.0),
+            new: names(&self.plan.new, &self.targets.1),
+            hooks_done: self.hooks_done,
+        }
+    }
+
+    fn report(&self) -> RenameReport {
+        RenameReport {
+            plan: self.plan.clone(),
+            steps: self.steps.clone(),
+            tmux_renamed: self.tmux_renamed,
+            agents_migrated: self.agents_migrated,
         }
     }
 }
 
-impl TargetStep {
-    /// `None` when nothing is to be renamed.
-    fn new(
-        record: &StackRecord,
-        member: &StackMemberRecord,
-        context: &WorkflowContext,
-        new_main: &str,
-        worktree: &Path,
-    ) -> Result<Option<Self>> {
-        let workdir = Some(worktree);
-        if !git::get_worktree_attachment_in(&member.handle, workdir).manages_mux() {
-            return Ok(None);
-        }
-        let mode =
-            git::get_worktree_mode_opt_in(&member.handle, workdir).unwrap_or(MuxMode::Window);
-        let old_main = record.main_handle(member);
-        let (default, new_name) = if member.is_main() {
-            (member.handle.clone(), new_main.to_string())
+fn refuse_jj(context: &WorkflowContext) -> Result<()> {
+    if context.jj {
+        bail!("renaming is not supported in jj repositories");
+    }
+    Ok(())
+}
+
+/// The branch checked out in the worktree at `path`; `None` for a detached
+/// HEAD.
+fn checked_out(path: &Path, context: &WorkflowContext) -> Result<Option<String>> {
+    git::list_worktrees_in(Some(&context.execution_dir))?
+        .into_iter()
+        .find(|(listed, _)| same_path(listed, path))
+        .map(|(_, branch)| (branch != "(detached)").then_some(branch))
+        .ok_or_else(|| anyhow!("Worktree '{}' is not registered", path.display()))
+}
+
+/// The names of the member's window or session before and after, without the
+/// prefix. One that was opened with a name of its own keeps it.
+fn targets(record: &StackRecord, member: &StackMemberRecord, new_main: &str) -> (String, String) {
+    let workdir = Some(member.worktree.as_path());
+    let mode = git::get_worktree_mode_opt_in(&member.handle, workdir).unwrap_or(MuxMode::Window);
+    let old_main = record.main_handle(member);
+    let (default, renamed) = if member.is_main() {
+        (member.handle.clone(), new_main.to_string())
+    } else {
+        (
+            target_name(old_main, &member.name),
+            target_name(new_main, &member.name),
+        )
+    };
+    let old = member.mux_target(mode, old_main);
+    if old == default {
+        (old, renamed)
+    } else {
+        (old.clone(), old)
+    }
+}
+
+struct Rename {
+    record: StackRecord,
+    /// The record as it was, for a rename that is taken back.
+    original: StackRecord,
+    members: Vec<Member>,
+    /// What is in the way of the stack as a whole, or of a member that could
+    /// not be planned.
+    problems: Vec<String>,
+    /// The member the command named, in `members`.
+    named: usize,
+    new_main: String,
+    rename_branch: bool,
+    /// An earlier run left this rename unfinished.
+    resumed: bool,
+}
+
+impl Rename {
+    /// Check everything that can be checked. Changes nothing.
+    fn plan(record: StackRecord, named: &str, request: &Request) -> Result<Self> {
+        let new_main = naming::derive_target_name(request.new_name)?;
+        let mut members = Vec::new();
+        let mut problems = Vec::new();
+        let resumed = record.rename.is_some();
+
+        if let Some(pending) = &record.rename {
+            if pending.new_name != new_main || pending.rename_branch != request.rename_branch {
+                let hint = record.finish_hint().unwrap_or_default();
+                bail!(
+                    "A rename of this stack to '{}' is not finished. Finish it first: run {hint}",
+                    pending.new_name
+                );
+            }
+            for entry in &pending.members {
+                match Member::resumed(&record, pending, entry) {
+                    Ok(Some(member)) => members.push(member),
+                    Ok(None) => eprintln!(
+                        "workmux: the worktree of stack member '{}' is gone, going on without it",
+                        entry.name
+                    ),
+                    Err(error) => problems.push(format!("{}: {error:#}", entry.name)),
+                }
+            }
         } else {
-            (
-                target_name(old_main, &member.name),
-                target_name(new_main, &member.name),
+            for member in record.unreachable() {
+                problems.push(format!(
+                    "{}: '{}' cannot be reached (is its disk mounted?), and renaming the \
+                     others would leave it behind",
+                    member.name,
+                    member.worktree.display()
+                ));
+            }
+            let live: Vec<&StackMemberRecord> = record.live_members().collect();
+            for member in live {
+                match Member::fresh(&record, member, request, &new_main) {
+                    Ok(member) => members.push(member),
+                    Err(error) => problems.push(format!("{}: {error:#}", member.name)),
+                }
+            }
+            if problems.is_empty() && !members.iter().any(Member::changes) {
+                bail!("Nothing to rename: the stack is called '{new_main}' already");
+            }
+            problems.extend(clashes(&members));
+        }
+
+        if members.is_empty() {
+            bail!(
+                "Cannot rename the stack, nothing was renamed:\n  {}",
+                if problems.is_empty() {
+                    "none of its worktrees is left".to_string()
+                } else {
+                    problems.join("\n  ")
+                }
+            );
+        }
+        let mux = members[0].context.mux.clone();
+        let mut plans: Vec<&mut RenamePlan> =
+            members.iter_mut().map(|member| &mut member.plan).collect();
+        workflow::check_mux(mux.as_ref(), &mut plans)?;
+
+        Ok(Self {
+            original: record.clone(),
+            named: members
+                .iter()
+                .position(|member| member.name == named)
+                .unwrap_or(0),
+            record,
+            members,
+            problems,
+            new_main,
+            rename_branch: request.rename_branch,
+            resumed,
+        })
+    }
+
+    /// Every problem, with the member it belongs to.
+    fn all_problems(&self) -> Vec<String> {
+        let of_members = self.members.iter().flat_map(|member| {
+            member
+                .plan
+                .problems
+                .iter()
+                .map(move |problem| format!("{}: {problem}", member.name))
+        });
+        self.problems.iter().cloned().chain(of_members).collect()
+    }
+
+    /// The command that finishes the rename, as the named member's
+    /// repository takes it.
+    fn command(&self) -> String {
+        let branch = if self.rename_branch { " --branch" } else { "" };
+        format!(
+            "'workmux rename {} {}{branch}'",
+            self.members[self.named].plan.old.handle, self.new_main
+        )
+    }
+
+    fn failures(&self) -> Vec<(String, &'static str, String)> {
+        self.members
+            .iter()
+            .flat_map(|member| {
+                let steps = &member.steps;
+                [
+                    ("branch", &steps.branch),
+                    ("worktree", &steps.worktree),
+                    ("mux", &steps.mux),
+                    ("agent_state", &steps.agent_state),
+                    ("hook", &steps.hook),
+                ]
+                .into_iter()
+                .filter_map(|(name, step)| match step {
+                    Step::Failed { error } => Some((member.name.clone(), name, error.clone())),
+                    _ => None,
+                })
+                .collect::<Vec<_>>()
+            })
+            .chain(
+                self.problems
+                    .iter()
+                    .map(|problem| ("stack".to_string(), "record", problem.clone())),
+            )
+            .collect()
+    }
+
+    /// Carry the plan out. An error means nothing was renamed. Otherwise the
+    /// members' steps say how far it got.
+    fn apply(&mut self, hook_output: ShellOutput) -> Result<()> {
+        if !self.resumed {
+            self.record.rename = Some(PendingRename {
+                new_name: self.new_main.clone(),
+                rename_branch: self.rename_branch,
+                members: self
+                    .members
+                    .iter()
+                    .filter(|member| member.changes())
+                    .map(Member::journal)
+                    .collect(),
+            });
+            self.record
+                .store()
+                .context("Could not record the rename, so nothing was renamed")?;
+        }
+        // The current directory must not be one that moves.
+        self.members[self.named].context.chdir_to_main_worktree()?;
+
+        // While the old name and directory still tell whose they are.
+        let mut unmarked = Vec::new();
+        for (index, member) in self.members.iter().enumerate() {
+            if let Err(error) = workflow::adopt(&member.plan, &member.context) {
+                if !self.resumed {
+                    self.original.store()?;
+                    return Err(error.context(format!(
+                        "Could not mark the windows of stack member '{}', so nothing was renamed",
+                        member.name
+                    )));
+                }
+                unmarked.push((index, error));
+            }
+        }
+
+        for index in 0..self.members.len() {
+            let Err(error) = self.move_member(index) else {
+                continue;
+            };
+            if self.resumed {
+                return Ok(());
+            }
+            return self.take_back(index, error);
+        }
+
+        for (index, member) in self.members.iter_mut().enumerate() {
+            member.steps.mux = match unmarked.iter().find(|(failed, _)| *failed == index) {
+                Some((_, error)) => Step::failed(error),
+                None => {
+                    workflow::rename_mux(&member.plan, &member.context, &mut member.tmux_renamed)
+                }
+            };
+        }
+        for member in &mut self.members {
+            member.steps.agent_state =
+                workflow::migrate_state(&member.plan, &mut member.agents_migrated);
+        }
+        self.run_hooks(hook_output);
+
+        if self.failures().is_empty() {
+            self.finish_record();
+        }
+        Ok(())
+    }
+
+    /// Branch, metadata and directory of one member, and the record after
+    /// them. On failure the member's own branch is put back, its step says
+    /// what failed, and the error is returned.
+    fn move_member(&mut self, index: usize) -> Result<()> {
+        let member = &mut self.members[index];
+        match workflow::rename_branch(&member.plan) {
+            Ok(step) => member.steps.branch = step,
+            Err(error) => {
+                member.steps.branch = Step::failed(&error);
+                return Err(error);
+            }
+        }
+        if member.plan.is_moved() {
+            member.steps.worktree = workflow::settle_metadata(&member.plan);
+            if let Step::Failed { error } = &member.steps.worktree {
+                return Err(anyhow!("{error}"));
+            }
+        } else if member.moves() {
+            if let Err((mut error, _)) = workflow::move_worktree(&member.plan) {
+                if member.steps.branch == Step::Done {
+                    match workflow::undo_branch(&member.plan) {
+                        Ok(()) => member.steps.branch = Step::Skipped,
+                        Err(undo) => error = error.context(format!("{undo:#}")),
+                    }
+                }
+                member.steps.worktree = Step::failed(&error);
+                return Err(error);
+            }
+            member.steps.worktree = Step::Done;
+        }
+        self.note_moved(index);
+        self.record.store().inspect_err(|error| {
+            self.members[index].steps.worktree = Step::failed(error);
+        })
+    }
+
+    /// Write into the record where the member is now.
+    fn note_moved(&mut self, index: usize) {
+        let member = &self.members[index];
+        let entry = &mut self.record.members[member.index];
+        let new = &member.plan.new;
+        entry.handle = new.handle.clone();
+        entry.worktree = new.path.clone();
+        entry.dir = new.dir.clone().unwrap_or_else(|| new.path.clone());
+        if !entry.is_main() && entry.suffix.is_none() {
+            entry.suffix = Some(member.suffix.clone());
+        }
+        if self.rename_branch
+            && let Some(branch) = &new.branch
+        {
+            entry.branch = branch.clone();
+            if entry.is_main() {
+                self.record.feature = branch.clone();
+            }
+        }
+    }
+
+    /// Give the members before `failed` their old names back. When every
+    /// member is where it was, the record is too and the error says that
+    /// nothing was renamed. When not, the rename stays unfinished.
+    fn take_back(&mut self, failed: usize, error: anyhow::Error) -> Result<()> {
+        let mut left = Vec::new();
+        for member in self.members[..failed].iter_mut().rev() {
+            let undone = match member.steps.worktree {
+                Step::Done => workflow::undo_move(&member.plan),
+                _ => Ok(()),
+            }
+            .and_then(|()| match member.steps.branch {
+                Step::Done => workflow::undo_branch(&member.plan),
+                _ => Ok(()),
+            });
+            if let Err(undo) = undone {
+                left.push(format!("{}: {undo:#}", member.name));
+            }
+        }
+        let id = self.record.id.clone();
+        let everything_back = left.is_empty()
+            && self.record.rename.as_ref().is_some_and(|pending| {
+                pending
+                    .members
+                    .iter()
+                    .all(|entry| !entry.moves() || entry.place(&id) == Place::Old)
+            });
+        if everything_back {
+            self.original.store()?;
+            return Err(error
+                .context(format!(
+                    "Failed to rename stack member '{}'",
+                    self.members[failed].name
+                ))
+                .context("The stack was not renamed"));
+        }
+        for problem in &left {
+            eprintln!("workmux: could not take back the renaming of stack member {problem}");
+        }
+        // The members say where they are; the intent stays for the next run.
+        self.record.settle();
+        if let Err(store) = self.record.store() {
+            self.problems
+                .push(format!("could not write the stack's record: {store:#}"));
+        }
+        Ok(())
+    }
+
+    /// The members' hooks first, the main worktree's last: it may read what
+    /// the others set up, so it waits for a later run when one of theirs
+    /// failed. A member whose hooks ran through is not run again.
+    fn run_hooks(&mut self, output: ShellOutput) {
+        let mut order: Vec<usize> = (0..self.members.len()).collect();
+        order.sort_by_key(|index| self.members[*index].main);
+        let mut failed: Option<String> = None;
+        for index in order {
+            let member = &self.members[index];
+            if !member.renames() {
+                continue;
+            }
+            let step = if member.hooks_done {
+                Step::Already
+            } else if let Some(other) = failed.as_ref().filter(|_| member.main) {
+                Step::Failed {
+                    error: format!("not run: the hooks of stack member '{other}' failed first"),
+                }
+            } else {
+                workflow::run_hooks(&member.plan, &member.context, output, &self.hook_env(index))
+            };
+            match &step {
+                Step::Done => self.note_hooks_done(index),
+                Step::Failed { .. } if !member.main => failed = Some(member.name.clone()),
+                _ => {}
+            }
+            self.members[index].steps.hook = step;
+        }
+    }
+
+    fn hook_env(&self, index: usize) -> Vec<(String, String)> {
+        let dir = |member: &Member| {
+            let new = &member.plan.new;
+            canon_or_self(new.dir.as_ref().unwrap_or(&new.path))
+                .to_string_lossy()
+                .into_owned()
+        };
+        let member = &self.members[index];
+        let mut env = vec![
+            ("WM_STACK_MEMBER".to_string(), member.name.clone()),
+            ("WM_CONFIG_DIR".to_string(), dir(member)),
+        ];
+        if member.main {
+            env.extend(
+                self.members
+                    .iter()
+                    .filter(|other| !other.main)
+                    .map(|other| (env_key(&other.name), dir(other))),
+            );
+        }
+        env
+    }
+
+    fn note_hooks_done(&mut self, index: usize) {
+        self.members[index].hooks_done = true;
+        let name = &self.members[index].name;
+        if let Some(entry) = self
+            .record
+            .rename
+            .as_mut()
+            .and_then(|pending| pending.members.iter_mut().find(|entry| entry.name == *name))
+        {
+            entry.hooks_done = true;
+        }
+        // A record that is not written only runs the hooks once more.
+        if let Err(error) = self.record.store() {
+            eprintln!("workmux: could not note that the hooks of '{name}' ran: {error:#}");
+        }
+    }
+
+    /// Everything is done: the record forgets the rename. A main worktree
+    /// that is gone is renamed in the record, as the windows of the members
+    /// are named after it.
+    fn finish_record(&mut self) {
+        self.record.rename = None;
+        if !self.members.iter().any(|member| member.main)
+            && let Some(main) = self
+                .record
+                .members
+                .iter_mut()
+                .find(|member| member.is_main())
+        {
+            main.handle = self.new_main.clone();
+            if self.rename_branch {
+                main.branch = self.new_main.clone();
+                self.record.feature = self.new_main.clone();
+            }
+        }
+        if let Err(error) = self.record.store() {
+            self.problems
+                .push(format!("could not write the stack's record: {error:#}"));
+        }
+    }
+
+    fn print_plan(&self, json: bool) -> Result<()> {
+        if json {
+            let mut named = self.members[self.named].plan.clone();
+            named.problems = self.all_problems();
+            let output = Output {
+                named,
+                stack: self.stack_info(),
+                members: self
+                    .members
+                    .iter()
+                    .map(|member| OutputMember {
+                        name: &member.name,
+                        main: member.main,
+                        body: &member.plan,
+                    })
+                    .collect(),
+            };
+            println!("{}", serde_json::to_string_pretty(&output)?);
+            return Ok(());
+        }
+        if self.resumed {
+            println!(
+                "Would finish the rename of the stack to '{}'",
+                self.new_main
+            );
+        } else {
+            println!("Would rename the stack to '{}'", self.new_main);
+        }
+        for member in &self.members {
+            println!("Stack member '{}' ({}):", member.name, member.repository());
+            crate::command::rename::print_plan(&member.plan);
+        }
+        if !self.problems.is_empty() {
+            println!("Problems of the stack:");
+            for problem in &self.problems {
+                println!("  - {problem}");
+            }
+        }
+        Ok(())
+    }
+
+    fn print_report(&self, json: bool) -> Result<()> {
+        if json {
+            let mut named = self.members[self.named].report();
+            named.plan.problems = self.all_problems();
+            let reports: Vec<RenameReport> = self.members.iter().map(Member::report).collect();
+            let output = Output {
+                named,
+                stack: self.stack_info(),
+                members: self
+                    .members
+                    .iter()
+                    .zip(&reports)
+                    .map(|(member, report)| OutputMember {
+                        name: &member.name,
+                        main: member.main,
+                        body: report,
+                    })
+                    .collect(),
+            };
+            println!("{}", serde_json::to_string_pretty(&output)?);
+        } else {
+            self.print_text();
+        }
+        for (member, step, error) in self.failures() {
+            eprintln!("✗ {member}: {step}: {error}");
+        }
+        Ok(())
+    }
+
+    fn print_text(&self) {
+        if self.resumed {
+            println!("Finishing the rename of the stack to '{}'", self.new_main);
+        }
+        let mut done = false;
+        for member in &self.members {
+            let (plan, steps, repo) = (&member.plan, &member.steps, member.repository());
+            if steps.worktree == Step::Done && !plan.is_moved() {
+                println!(
+                    "✓ Renamed {repo}/{} -> {} (stack member '{}')",
+                    plan.old.handle, plan.new.handle, member.name
+                );
+            }
+            if steps.branch == Step::Done
+                && let (Some(old), Some(new)) = (&plan.old.branch, &plan.new.branch)
+            {
+                println!("✓ Renamed branch '{old}' -> '{new}' in {repo}");
+            }
+            if steps.hook == Step::Done {
+                println!("✓ Ran post_rename hooks of stack member '{}'", member.name);
+            }
+            done |= [
+                &steps.branch,
+                &steps.worktree,
+                &steps.mux,
+                &steps.agent_state,
+                &steps.hook,
+            ]
+            .contains(&&Step::Done);
+        }
+        let count = |noun: &str, count: usize| {
+            let plural = if count == 1 { "" } else { "s" };
+            format!("{count} {noun}{plural}")
+        };
+        let renamed: usize = self.members.iter().map(|member| member.tmux_renamed).sum();
+        if renamed > 0 {
+            println!("✓ Renamed {}", count("tmux target", renamed));
+        }
+        let migrated: usize = self
+            .members
+            .iter()
+            .map(|member| member.agents_migrated)
+            .sum();
+        if migrated > 0 {
+            println!("✓ Updated {}", count("agent state file", migrated));
+        }
+        if self.resumed && !done && self.failures().is_empty() {
+            println!("Nothing left to do");
+        }
+        if self.members.iter().any(|member| {
+            member.steps.worktree == Step::Done
+                && !member.plan.is_moved()
+                && member.plan.has_open_target()
+        }) {
+            println!(
+                "\nPrograms running in these worktrees keep the old path: restart agents and \
+                 servers."
+            );
+        }
+    }
+
+    fn stack_info(&self) -> StackInfo<'_> {
+        StackInfo {
+            id: &self.record.id,
+            project: &self.record.project,
+            feature: &self.record.feature,
+        }
+    }
+}
+
+/// Members of one repository that would get the same handle or branch.
+fn clashes(members: &[Member]) -> Vec<String> {
+    let mut problems = Vec::new();
+    for (index, member) in members.iter().enumerate() {
+        let same_repository = |other: &&Member| {
+            same_path(
+                &other.context.git_common_dir,
+                &member.context.git_common_dir,
             )
         };
-        let old_name = member.mux_target(mode, old_main);
-        if old_name != default || old_name == new_name {
-            return Ok(None);
+        for other in members[..index].iter().filter(same_repository) {
+            let (new, taken) = (&member.plan.new, &other.plan.new);
+            if new.handle == taken.handle {
+                problems.push(format!(
+                    "{}: '{}' is what '{}' would be called too",
+                    member.name, new.handle, other.name
+                ));
+            } else if new.branch.is_some()
+                && new.branch == taken.branch
+                && member.plan.old.branch != member.plan.new.branch
+            {
+                problems.push(format!(
+                    "{}: branch '{}' is what the branch of '{}' would be called too",
+                    member.name,
+                    new.branch.as_deref().unwrap_or_default(),
+                    other.name
+                ));
+            }
         }
-        let stored = match mode {
-            MuxMode::Window => git::get_worktree_target_window_in(&member.handle, workdir),
-            MuxMode::Session => git::get_worktree_target_session_in(&member.handle, workdir),
-        };
-        let old_full = prefixed(&context.prefix, &old_name);
-        let new_full = prefixed(&context.prefix, &new_name);
-        let parent_session = git::get_worktree_window_session_in(&member.handle, workdir)
-            .filter(|_| mode == MuxMode::Window);
-        // Found before the worktree moves: windows of an older workmux are
-        // recognized by the path they are in.
-        let mut windows = Vec::new();
-        if mode == MuxMode::Window && context.mux.is_running().unwrap_or(false) {
-            let token = git::get_worktree_window_token_in(&member.handle, workdir)
-                .filter(|_| context.mux.supports_window_ownership());
-            windows = match token {
-                Some(token) => context
-                    .mux
-                    .resolve_owned_window_targets(
-                        &token,
-                        &old_full,
-                        parent_session.as_deref(),
-                        worktree,
-                    )?
-                    .into_iter()
-                    .map(|owned| owned.target)
-                    .collect(),
-                None => {
-                    let pattern = duplicate_name_regex(&old_full);
-                    Self::names(context, parent_session.as_deref())?
-                        .into_iter()
-                        .filter(|name| pattern.is_match(name))
-                        .map(|name| WindowTarget::new(name, parent_session.clone()))
-                        .collect()
-                }
-            };
-        }
-        Ok(Some(Self {
-            mode,
-            new_name,
-            stored: stored.is_some(),
-            old_full,
-            new_full,
-            parent_session,
-            windows,
-        }))
     }
+    problems
+}
 
-    fn names(context: &WorkflowContext, parent_session: Option<&str>) -> Result<Vec<String>> {
-        let names = match parent_session {
-            Some(session) => context.mux.get_window_names_in_session(session)?,
-            None => context.mux.get_all_window_names()?,
-        };
-        Ok(names.into_iter().collect())
-    }
+/// The plan or the report of a stack: that of the named member, as the
+/// rename of one worktree prints it, then the stack and all its members.
+#[derive(Serialize)]
+struct Output<'a, Named: Serialize, Body: Serialize> {
+    #[serde(flatten)]
+    named: Named,
+    stack: StackInfo<'a>,
+    members: Vec<OutputMember<'a, Body>>,
+}
 
-    /// The new name must be free, or be the old one of another member.
-    fn check(&self, context: &WorkflowContext, steps: &[Step]) -> Result<()> {
-        if !context.mux.is_running().unwrap_or(false) {
-            return Ok(());
-        }
-        match self.mode {
-            MuxMode::Session => {
-                if context.mux.session_exists(&self.new_full)? {
-                    bail!("session '{}' already exists", self.new_full);
-                }
-            }
-            MuxMode::Window => {
-                let pattern = duplicate_name_regex(&self.new_full);
-                let own: Vec<&str> = steps
-                    .iter()
-                    .filter_map(|step| step.target.as_ref())
-                    .flat_map(|target| &target.windows)
-                    .map(|window| window.full_name.as_str())
-                    .collect();
-                let names = Self::names(context, self.parent_session.as_deref())?;
-                if let Some(name) = names
-                    .iter()
-                    .find(|name| pattern.is_match(name) && !own.contains(&name.as_str()))
-                {
-                    bail!("window '{name}' already exists");
-                }
-            }
-        }
-        Ok(())
-    }
+#[derive(Serialize)]
+struct StackInfo<'a> {
+    id: &'a str,
+    project: &'a str,
+    feature: &'a str,
+}
 
-    fn rename(&self, context: &WorkflowContext, handle: &str, worktree: &Path) -> Result<()> {
-        // First, as workmux finds a window by its name when it has no token.
-        if self.stored {
-            let key = match self.mode {
-                MuxMode::Window => "target-window",
-                MuxMode::Session => "target-session",
-            };
-            git::set_worktree_meta_in(handle, key, &self.new_name, Some(worktree))?;
-        }
-        if !context.mux.is_running().unwrap_or(false) {
-            return Ok(());
-        }
-        if self.mode == MuxMode::Session {
-            if context.mux.session_exists(&self.old_full)? {
-                context.mux.rename_session(&self.old_full, &self.new_full)?;
-            }
-            return Ok(());
-        }
-        for window in &self.windows {
-            let name = remap_duplicate_name(&window.full_name, &self.old_full, &self.new_full);
-            match &window.window_id {
-                // tmux takes a window's id wherever it takes a pane's.
-                Some(id) => context.mux.rename_window_at_pane(id, &name)?,
-                None => context.mux.rename_window(&window.full_name, &name)?,
-            }
-        }
-        Ok(())
-    }
+#[derive(Serialize)]
+struct OutputMember<'a, Body: Serialize> {
+    name: &'a str,
+    main: bool,
+    #[serde(flatten)]
+    body: &'a Body,
 }
 
 impl StackRecord {
     /// What the branch and the handle of `member` add to those of the main
-    /// worktree.
+    /// worktree. A record that does not say derives it from the names, which
+    /// holds as long as the main worktree's are up to date.
     fn suffix<'a>(&self, member: &'a StackMemberRecord) -> &'a str {
+        if member.is_main() {
+            return "";
+        }
+        if let Some(suffix) = &member.suffix {
+            return suffix;
+        }
         let Some(main) = self.members.iter().find(|member| member.is_main()) else {
             return "";
         };
@@ -488,27 +1030,10 @@ impl StackRecord {
             .unwrap_or_default()
     }
 
-    /// The windows of the members are named after the main worktree, also when
-    /// it is gone.
-    fn rename_absent_main(&mut self, new_name: &str) -> Result<()> {
-        let is_live = self.live_members().any(StackMemberRecord::is_main);
-        if !is_live && let Some(main) = self.members.iter_mut().find(|member| member.is_main()) {
-            main.handle = naming::derive_target_name(new_name)?;
-        }
-        Ok(())
-    }
-
-    /// Note that `step` was done.
-    fn renamed(&mut self, step: &Step) {
-        let member = &mut self.members[step.index];
-        member.handle = step.new_handle.clone();
-        member.worktree = step.new_path.clone();
-        member.dir = step.new_path.join(&step.rel_dir);
-        if let Some((_, new)) = &step.branches {
-            member.branch = new.clone();
-            if member.is_main() {
-                self.feature = new.clone();
-            }
-        }
+    fn index_of(&self, member: &StackMemberRecord) -> Result<usize> {
+        self.members
+            .iter()
+            .position(|other| other.name == member.name)
+            .context("The member is not in the record")
     }
 }
