@@ -19,14 +19,15 @@ pub fn run(names: Vec<String>, rename_branch: bool, dry_run: bool, json: bool) -
         _ => return Err(anyhow!("Expected 1 or 2 positional arguments")),
     };
 
-    if let Some((record, _)) = crate::stack::find(&old_name, &std::env::current_dir()?)? {
-        if dry_run || json {
-            bail!(
-                "'{old_name}' is in a stack, whose rename supports neither --dry-run nor --json; \
-                 'workmux stack info --json' tells whether a worktree is in a stack"
-            );
-        }
-        return crate::stack::rename::run(record, &new_name, rename_branch);
+    if let Some((record, named)) = crate::stack::rename::find(&old_name, &std::env::current_dir()?)?
+    {
+        let request = crate::stack::rename::Request {
+            new_name: &new_name,
+            rename_branch,
+            dry_run,
+            json,
+        };
+        return crate::stack::rename::run(record, &named, &request);
     }
 
     let config = config::Config::load(None)?;
@@ -110,7 +111,7 @@ fn current_worktree() -> Result<String> {
         .ok_or_else(|| anyhow!("Could not derive handle from {}", root.display()))
 }
 
-fn print_plan(plan: &RenamePlan) {
+pub(crate) fn print_plan(plan: &RenamePlan) {
     if plan.resumed {
         println!(
             "Would finish renaming '{}' -> '{}' (the directory has moved already)",

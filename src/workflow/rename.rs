@@ -24,7 +24,7 @@ use tracing::{info, warn};
 use crate::cmd::{self, ShellOutput};
 use crate::config::MuxMode;
 use crate::multiplexer::util::prefixed;
-use crate::multiplexer::{OwnedWindowTarget, WindowTarget, adoption_candidates};
+use crate::multiplexer::{Multiplexer, OwnedWindowTarget, WindowTarget, adoption_candidates};
 use crate::state::StateStore;
 use crate::util::canon_or_self;
 use crate::{git, naming};
@@ -84,6 +84,22 @@ pub struct RenamePlan {
     pub problems: Vec<String>,
     #[serde(skip)]
     inner: Internal,
+}
+
+impl RenamePlan {
+    /// The directory is at its new path already.
+    pub(crate) fn is_moved(&self) -> bool {
+        self.inner.moved
+    }
+
+    /// Whether a window or session of the worktree is open.
+    pub(crate) fn has_open_target(&self) -> bool {
+        match &self.mux {
+            Some(MuxPlan::Window { windows }) => !windows.is_empty(),
+            Some(MuxPlan::Session { exists, .. }) => *exists,
+            None => false,
+        }
+    }
 }
 
 #[derive(Debug, Clone, Default)]
@@ -325,7 +341,7 @@ pub fn plan(
                 .to_string(),
         );
     }
-    check_mux(context, &mut [&mut plan])?;
+    check_mux(context.mux.as_ref(), &mut [&mut plan])?;
     Ok(plan)
 }
 
@@ -525,7 +541,7 @@ fn discover_mux(
         // Backends that cannot mark windows know them by name only.
         let old_pattern = duplicate_name_regex(&old_full);
         let new_pattern = duplicate_name_regex(&new_full);
-        window_names(context, parent_session)?
+        window_names(context.mux.as_ref(), parent_session)?
             .into_iter()
             .filter(|name| old_pattern.is_match(name) || (resumed && new_pattern.is_match(name)))
             .map(|name| WindowTarget::new(name, inner.parent_session.clone()))
@@ -550,13 +566,10 @@ fn discover_mux(
     Ok(Some(MuxPlan::Window { windows }))
 }
 
-fn window_names(
-    context: &WorkflowContext,
-    parent_session: Option<&str>,
-) -> Result<HashSet<String>> {
+fn window_names(mux: &dyn Multiplexer, parent_session: Option<&str>) -> Result<HashSet<String>> {
     match parent_session {
-        Some(session) => context.mux.get_window_names_in_session(session),
-        None => context.mux.get_all_window_names(),
+        Some(session) => mux.get_window_names_in_session(session),
+        None => mux.get_all_window_names(),
     }
 }
 
@@ -564,8 +577,7 @@ fn window_names(
 /// worktrees one command renames: a name is free when the window that has it
 /// now gives it up in the same rename, and taken when another of them is to
 /// get it or keeps it.
-pub(crate) fn check_mux(context: &WorkflowContext, plans: &mut [&mut RenamePlan]) -> Result<()> {
-    let mux = context.mux.as_ref();
+pub(crate) fn check_mux(mux: &dyn Multiplexer, plans: &mut [&mut RenamePlan]) -> Result<()> {
     let mut found: Vec<(usize, String)> = Vec::new();
 
     if !mux.supports_rename() {
@@ -685,7 +697,7 @@ pub(crate) fn check_mux(context: &WorkflowContext, plans: &mut [&mut RenamePlan]
             if renamed.is_empty() {
                 continue;
             }
-            let names = window_names(context, plan.inner.parent_session.as_deref())?;
+            let names = window_names(mux, plan.inner.parent_session.as_deref())?;
             for window in renamed {
                 if names.contains(&window.new_name) && !ours.contains(&window.new_name) {
                     found.push((
@@ -883,6 +895,18 @@ fn restore_metadata(plan: &RenamePlan) -> Result<()> {
     Ok(())
 }
 
+/// Take a finished move back: the directory, then the metadata.
+pub(crate) fn undo_move(plan: &RenamePlan) -> Result<()> {
+    if !plan.old.path.exists() {
+        git::move_worktree_in(
+            &plan.new.path,
+            &plan.old.path,
+            Some(plan.inner.repo.as_path()),
+        )?;
+    }
+    restore_metadata(plan)
+}
+
 /// Rename the tmux windows or session, and the stored target name.
 pub(crate) fn rename_mux(
     plan: &RenamePlan,
@@ -959,30 +983,32 @@ pub(crate) fn rename_mux(
     }
 }
 
-/// Point agent state and sandbox container markers at the new path.
+/// Point agent state and sandbox container markers at the new path, and the
+/// agents' window names at the new one. `migrated` gets the number of agent
+/// state files.
 pub(crate) fn migrate_state(plan: &RenamePlan, migrated: &mut usize) -> Step {
-    if plan.old.handle == plan.new.handle {
+    if plan.old.handle == plan.new.handle && plan.inner.old_full == plan.inner.new_full {
         return Step::Skipped;
     }
     let result = StateStore::new().and_then(|store| {
-        let count = store.migrate_worktree_paths(
+        let agents = store.migrate_worktree_paths(
             &plan.inner.old_canonical,
             &plan.new.path,
             &plan.inner.old_full,
             &plan.inner.new_full,
         )?;
-        store.migrate_container_handle(
+        let markers = store.migrate_container_handle(
             &plan.old.handle,
             &plan.new.handle,
             &plan.inner.old_canonical,
             &plan.new.path,
         )?;
-        Ok(count)
+        Ok((agents, markers))
     });
     match result {
-        Ok(0) => Step::Skipped,
-        Ok(count) => {
-            *migrated = count;
+        Ok((0, 0)) => Step::Skipped,
+        Ok((agents, _)) => {
+            *migrated = agents;
             Step::Done
         }
         Err(error) => {

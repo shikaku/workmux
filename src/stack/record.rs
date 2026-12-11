@@ -144,6 +144,16 @@ impl StackRecord {
             })
     }
 
+    /// The members whose worktrees are not there and cannot be told to be
+    /// gone either: the place their repository's worktrees are kept in is
+    /// missing, as on a disk that is not mounted.
+    pub(super) fn unreachable(&self) -> impl Iterator<Item = &StackMemberRecord> {
+        self.members.iter().filter(|member| {
+            !member.worktree.exists()
+                && !member.worktree.ancestors().nth(2).is_some_and(Path::exists)
+        })
+    }
+
     /// Whether all the worktrees are gone. One on a disk that is not mounted
     /// is not.
     fn is_over(&self) -> bool {

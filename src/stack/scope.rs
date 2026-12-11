@@ -34,11 +34,15 @@ pub fn find_by_path_quiet(worktree: &Path) -> Result<Option<(StackRecord, StackM
     lookup(worktree, false)
 }
 
-fn lookup(worktree: &Path, warn: bool) -> Result<Option<(StackRecord, StackMemberRecord)>> {
-    if std::env::var_os(crate::frozen_config::FROZEN_CONFIG_ENV).is_some()
+/// Whether commands here act on single worktrees only: a sandboxed agent's
+/// command is handled with a frozen config, and the guest has no records.
+pub(super) fn outside_stacks() -> bool {
+    std::env::var_os(crate::frozen_config::FROZEN_CONFIG_ENV).is_some()
         || crate::sandbox::guest::is_sandbox_guest()
-        || !worktree.exists()
-    {
+}
+
+fn lookup(worktree: &Path, warn: bool) -> Result<Option<(StackRecord, StackMemberRecord)>> {
+    if outside_stacks() || !worktree.exists() {
         return Ok(None);
     }
     let record = match StackRecord::of_worktree(&handle_of(worktree)?, worktree, warn)? {

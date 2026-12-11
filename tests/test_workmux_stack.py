@@ -3,6 +3,7 @@
 import json
 import re
 import shlex
+import shutil
 import subprocess
 from dataclasses import dataclass
 from pathlib import Path
@@ -26,6 +27,7 @@ from .conftest import (
     write_global_workmux_config,
 )
 from .support.agent_state import (
+    get_agents_dir,
     list_agent_state_files,
     mark_agent_state,
     stabilize_tmux_pane,
@@ -836,6 +838,70 @@ class TestStackOpenClose:
         assert "no conversation to continue" in result.stdout
 
 
+def refusing_moves(stack: Stack, *worktrees: str) -> dict[str, str]:
+    """The environment of a run in which `git worktree move` fails for the
+    worktrees whose paths end with one of `worktrees`: a failure that no check
+    sees coming."""
+    directory = stack.env.tmp_path / "git-refusing-moves"
+    directory.mkdir(exist_ok=True)
+    git = shutil.which("git", path=stack.env.env["PATH"])
+    assert git
+    shim = directory / "git"
+    shim.write_text(
+        f"""#!/bin/sh
+previous=
+moved=
+for argument in "$@"; do
+  if [ "$previous" = move ]; then moved=$argument; fi
+  previous=$argument
+done
+for refused in $WM_TEST_REFUSED_MOVES; do
+  case "$moved" in
+    *"$refused")
+      echo "fatal: the test refuses to move $moved" >&2
+      exit 1
+      ;;
+  esac
+done
+exec {shlex.quote(git)} "$@"
+"""
+    )
+    shim.chmod(0o755)
+    return {
+        "PATH": f"{directory}:{stack.env.env['PATH']}",
+        "WM_TEST_REFUSED_MOVES": " ".join(worktrees),
+    }
+
+
+def window_names(stack: Stack) -> dict[str, str]:
+    """Window name by id, in every session."""
+    assert isinstance(stack.env, TmuxEnvironment)
+    out = stack.env.tmux(
+        ["list-windows", "-a", "-F", "#{window_id} #{window_name}"]
+    ).stdout
+    return dict(line.split(" ", 1) for line in out.splitlines() if line)
+
+
+def forget_tokens(stack: Stack, metadata: bool = True) -> None:
+    """Make the windows look like those of a workmux that did not mark them.
+    With `metadata` unset the worktrees still have a token to mark them with."""
+    assert isinstance(stack.env, TmuxEnvironment)
+    for window in window_names(stack):
+        for option in ("@workmux_token", "@workmux_primary"):
+            stack.env.tmux(["set-option", "-wu", "-t", window, option])
+    for repo in (stack.shop, stack.portal) if metadata else ():
+        # Fails when there is none, as in a repository without worktrees.
+        keys = subprocess.run(
+            ["git", "config", "--name-only", "--get-regexp", "window-token$"],
+            cwd=repo,
+            capture_output=True,
+            text=True,
+            env=stack.env.env,
+        ).stdout
+        for key in keys.split():
+            stack.git(repo, "config", "--unset", key)
+
+
 class TestStackRename:
     def assert_named(self, stack: Stack, handle: str, old: str) -> None:
         for repo in (stack.shop, stack.portal):
@@ -901,12 +967,16 @@ class TestStackRename:
 
     def test_failure_takes_back_what_was_renamed(self, stack: Stack):
         stack.run("add feat/x -b")
-        portal = stack.worktree(stack.portal, "feat-x")
-        stack.git(stack.portal, "worktree", "lock", str(portal))
         before = stack.record(stack.shop, "feat-x")
 
-        result = stack.run("rename feat-x feat-y -b", expect_fail=True)
+        # The checks pass; the second member's move fails.
+        result = stack.run(
+            "rename feat-x feat-y -b",
+            expect_fail=True,
+            pre_run_env=refusing_moves(stack, "portal__worktrees/feat-x"),
+        )
 
+        assert result.exit_code == 1
         assert "The stack was not renamed" in result.stderr
         assert stack.record(stack.portal, "feat-x") == before
         assert stack.worktree(stack.shop, "feat-x").exists()
@@ -918,7 +988,6 @@ class TestStackRename:
         meta = stack.git(stack.shop, "config", "--get-regexp", "^workmux\\.worktree")
         assert "feat-y" not in meta
 
-        stack.git(stack.portal, "worktree", "unlock", str(portal))
         stack.run("rename feat-x feat-y")
         self.assert_named(stack, "feat-y", "feat-x")
 
@@ -2034,3 +2103,481 @@ class TestStackSidebar:
             assert not shows("cms")
         finally:
             cli("off")
+
+
+def hook(log: Path, *then: str) -> list[str]:
+    """`post_rename` commands that write down what the hook was given."""
+    seen = (
+        "$WM_STACK_MEMBER $WM_OLD_HANDLE $WM_HANDLE $PWD $WM_CONFIG_DIR "
+        "${WM_STACK_DIR_PORTAL:-none}"
+    )
+    return [f'echo "{seen}" >> {shlex.quote(str(log))}', *then]
+
+
+class TestStackRenameChecks:
+    """What is in the way is found before anything is renamed, and only what
+    is really in the way."""
+
+    def assert_untouched(self, stack: Stack) -> None:
+        for repo in (stack.shop, stack.portal):
+            assert (stack.worktree(repo, "feat-x") / ".git").exists()
+            assert not stack.worktree(repo, "feat-y").exists()
+            assert "rename" not in stack.record(repo, "feat-x")
+        assert_window_exists(stack.env, "wm-feat-x")
+        assert_window_exists(stack.env, "wm-feat-x-portal")
+
+    def test_a_locked_member_is_found_first(self, stack: Stack):
+        stack.run("add feat-x -b")
+        portal = stack.worktree(stack.portal, "feat-x")
+        stack.git(stack.portal, "worktree", "lock", str(portal))
+
+        result = stack.run("rename feat-x feat-y --json", expect_fail=True)
+
+        assert result.exit_code == 1
+        assert "nothing was renamed" in result.stderr
+        plan = json.loads(result.stdout)
+        assert plan["problems"] == ["portal: the worktree is locked"]
+        assert [member["problems"] for member in plan["members"]] == [
+            [],
+            ["the worktree is locked"],
+        ]
+        self.assert_untouched(stack)
+
+    def test_a_branch_in_the_namespace_is_found_first(self, stack: Stack):
+        stack.run("add feat-x -b")
+        stack.git(stack.portal, "branch", "feat-y/sub", "main")
+
+        result = stack.run("rename feat-x feat-y -b", expect_fail=True)
+
+        assert result.exit_code == 1
+        assert "portal: branch 'feat-y/sub' exists" in result.stderr
+        self.assert_untouched(stack)
+        assert "feat-x" in stack.branches(stack.shop)
+
+    def test_leftover_metadata_of_the_new_name_is_found_first(self, stack: Stack):
+        stack.run("add feat-x -b")
+        stack.git(stack.portal, "config", "workmux.worktree.feat-y.mode", "session")
+
+        result = stack.run("rename feat-x feat-y", expect_fail=True)
+
+        assert "portal: git config already holds workmux metadata" in result.stderr
+        self.assert_untouched(stack)
+
+    def test_the_window_of_a_worktree_named_alike_is_not_in_the_way(self, stack: Stack):
+        """`wm-feat-y-2` is the window of the worktree `feat-y-2`, not a second
+        window of `feat-y`."""
+        stack.run("add feat-x -b")
+        stack.run("add feat-y-2 -b", cwd=stack.portal)
+
+        stack.run("rename feat-x feat-y")
+
+        names = set(window_names(stack).values())
+        assert {"wm-feat-y", "wm-feat-y-portal", "wm-feat-y-2"} <= names
+
+    def test_a_name_is_taken_in_the_session_of_the_window(self, stack: Stack):
+        assert isinstance(stack.env, TmuxEnvironment)
+        stack.run("add feat-x -b")
+        stack.env.new_session("elsewhere")
+        stack.env.tmux(["new-window", "-d", "-t", "elsewhere:", "-n", "wm-feat-y"])
+        [session] = [
+            line.split()[0]
+            for line in stack.env.tmux(
+                ["list-windows", "-a", "-F", "#{session_name} #{window_name}"]
+            ).stdout.splitlines()
+            if line.endswith(" wm-feat-x")
+        ]
+        stack.env.tmux(["new-window", "-d", "-t", f"{session}:", "-n", "wm-feat-z"])
+
+        # Taken where the windows of the stack are.
+        result = stack.run("rename feat-x feat-z", expect_fail=True)
+        assert "cms: tmux window 'wm-feat-z' already exists" in result.stderr
+        assert "nothing was renamed" in result.stderr
+        assert "wm-feat-x" in window_names(stack).values()
+
+        # Taken in another session only.
+        stack.run("rename feat-x feat-y")
+        assert {"wm-feat-y", "wm-feat-y-portal"} <= set(
+            stack.env.list_windows_in_session(session)
+        )
+
+    def test_a_member_keeping_its_name_holds_it(self, stack: Stack):
+        """The main window was opened as `feat-y-portal` and keeps that name,
+        which is what the member's window is to be called."""
+        stack.run("add feat-x -b --target-name feat-y-portal")
+
+        result = stack.run("rename feat-x feat-y", expect_fail=True)
+
+        assert "portal: tmux window 'wm-feat-y-portal' already exists" in result.stderr
+        assert stack.worktree(stack.shop, "feat-x").exists()
+
+    def test_windows_without_a_token_are_told_by_their_directory(self, stack: Stack):
+        """Windows of a workmux that did not mark them: `wm-feat-x-2` is in
+        another worktree, and keeps its name."""
+        stack.run("add feat-x -b")
+        stack.run("add feat-x-2 -b", cwd=stack.portal)
+        forget_tokens(stack)
+
+        stack.run("rename feat-x feat-y")
+
+        names = set(window_names(stack).values())
+        assert {"wm-feat-y", "wm-feat-y-portal", "wm-feat-x-2"} <= names
+        assert "wm-feat-y-2" not in names
+
+    def test_windows_without_a_token_from_run_shell(self, stack: Stack):
+        """A key binding runs the command without a pane of its own, and tmux
+        takes the newest session for the current one."""
+        assert isinstance(stack.env, TmuxEnvironment)
+        stack.run("add feat-x -b")
+        forget_tokens(stack)
+        stack.env.new_session("newest")
+        out = stack.env.tmp_path / "run-shell.out"
+        script = stack.env.tmp_path / "run-shell.sh"
+        script.write_text(
+            f"cd {shlex.quote(str(stack.cms))}\n"
+            f"{shlex.quote(str(stack.exe))} rename feat-x feat-y"
+            f" > {shlex.quote(str(out))} 2>&1\n"
+            f"echo exit=$? >> {shlex.quote(str(out))}\n"
+        )
+
+        stack.env.tmux(
+            ["run-shell", "-t", "test:", f"/bin/sh {shlex.quote(str(script))}"]
+        )
+
+        assert "exit=0" in out.read_text(), out.read_text()
+        names = set(window_names(stack).values())
+        assert {"wm-feat-y", "wm-feat-y-portal"} <= names
+        assert not {"wm-feat-x", "wm-feat-x-portal"} & names
+
+    def test_a_refused_rename_marks_no_window(self, stack: Stack):
+        assert isinstance(stack.env, TmuxEnvironment)
+        stack.run("add feat-x -b")
+        forget_tokens(stack, metadata=False)
+        stack.worktree(stack.portal, "feat-y").mkdir()
+
+        stack.run("rename feat-x feat-y", expect_fail=True)
+
+        tokens = stack.env.tmux(
+            ["list-windows", "-a", "-F", "#{@workmux_token}"]
+        ).stdout.split()
+        assert tokens == []
+
+    def test_dry_run_shows_every_member_and_changes_nothing(self, stack: Stack):
+        stack.run("add feat-x -b")
+
+        result = stack.run("rename feat-x feat-y -b --dry-run --json", cwd=stack.portal)
+
+        plan = json.loads(result.stdout)
+        assert set(plan) == {
+            "old",
+            "new",
+            "resumed",
+            "mux",
+            "problems",
+            "stack",
+            "members",
+        }
+        assert set(plan["stack"]) == {"id", "project", "feature"}
+        assert plan["stack"]["project"] == "cms"
+        assert [(m["name"], m["main"]) for m in plan["members"]] == [
+            ("cms", True),
+            ("portal", False),
+        ]
+        cms, portal = plan["members"]
+        # First the member the command named, as a single rename tells it.
+        assert plan["old"] == portal["old"] and plan["new"] == portal["new"]
+        assert Path(plan["new"]["path"]).parent.name == "portal__worktrees"
+        assert set(cms["old"]) == {"handle", "path", "dir", "branch"}
+        assert cms["old"]["dir"].endswith("/feat-x/packages/cms")
+        assert cms["new"]["dir"].endswith("/feat-y/packages/cms")
+        assert cms["new"]["branch"] == "feat-y"
+        [window] = portal["mux"]["windows"]
+        assert (window["name"], window["new_name"]) == (
+            "wm-feat-x-portal",
+            "wm-feat-y-portal",
+        )
+        assert plan["problems"] == []
+        text = stack.run("rename feat-x feat-y --dry-run").stdout
+        assert "Stack member 'portal'" in text
+        TestStackRenameChecks.assert_untouched(self, stack)
+
+    def test_json_reports_every_member(self, stack: Stack):
+        stack.run("add feat-x -b")
+
+        result = stack.run("rename feat-x feat-y -b --json")
+
+        report = json.loads(result.stdout)
+        assert {"steps", "tmux_renamed", "agents_migrated", "stack"} <= set(report)
+        assert report["new"]["path"].endswith("shop__worktrees/feat-y")
+        for member in report["members"]:
+            assert member["steps"]["worktree"] == {"status": "done"}
+            assert member["steps"]["branch"] == {"status": "done"}
+            assert member["steps"]["mux"] == {"status": "done"}
+        assert report["stack"]["feature"] == "feat-y"
+        assert "rename" not in stack.record(stack.shop, "feat-y")
+
+
+class TestStackRenameRecovery:
+    """A rename that stopped halfway says so, and the same command finishes
+    it."""
+
+    def assert_renamed(self, stack: Stack) -> None:
+        for repo in (stack.shop, stack.portal):
+            assert stack.worktree(repo, "feat-y").exists()
+            assert not stack.worktree(repo, "feat-x").exists()
+            record = stack.record(repo, "feat-y")
+            assert "rename" not in record
+            assert [member["handle"] for member in record["members"]] == ["feat-y"] * 2
+        assert_window_exists(stack.env, "wm-feat-y")
+        assert_window_exists(stack.env, "wm-feat-y-portal")
+
+    def test_a_move_that_cannot_be_taken_back_is_finished_later(self, stack: Stack):
+        stack.run("add feat-x -b")
+
+        # The second member does not move, and the first does not move back.
+        result = stack.run(
+            "rename feat-x feat-y -b --json",
+            expect_fail=True,
+            pre_run_env=refusing_moves(
+                stack, "portal__worktrees/feat-x", "shop__worktrees/feat-y"
+            ),
+        )
+
+        assert result.exit_code == 10
+        assert "rename_incomplete" in result.stderr
+        cms, portal = json.loads(result.stdout)["members"]
+        assert cms["steps"]["worktree"]["status"] == "done"
+        assert portal["steps"]["worktree"]["status"] == "failed"
+        assert stack.worktree(stack.shop, "feat-y").exists()
+        assert stack.worktree(stack.portal, "feat-x").exists()
+        record = stack.record(stack.shop, "feat-y")
+        assert record["rename"]["new_name"] == "feat-y"
+        assert [member["handle"] for member in record["members"]] == [
+            "feat-y",
+            "feat-x",
+        ]
+        # The whole stack is still one stack, whichever member is asked.
+        info = stack.run(
+            "stack info --json", cwd=stack.worktree(stack.portal, "feat-x")
+        )
+        assert len(json.loads(info.stdout)["members"]) == 2
+
+        result = stack.run("rename feat-x feat-y -b --json", cwd=stack.portal)
+
+        cms, portal = json.loads(result.stdout)["members"]
+        assert cms["resumed"] and cms["steps"]["worktree"]["status"] == "already"
+        assert portal["steps"]["worktree"]["status"] == "done"
+        self.assert_renamed(stack)
+        assert {"feat-y"} == {
+            member["branch"] for member in stack.record(stack.shop, "feat-y")["members"]
+        }
+
+    def test_agent_state_that_was_not_written_is_written_by_the_next_run(
+        self, agents: Stack
+    ):
+        directory = get_agents_dir(agents.env)
+        directory.chmod(0o555)
+        try:
+            result = agents.run("rename feat-x feat-y", expect_fail=True)
+        finally:
+            directory.chmod(0o755)
+
+        assert result.exit_code == 10
+        assert "cms: agent_state" in result.stderr
+        assert "'workmux rename feat-x feat-y' again" in result.stderr
+        assert agents.worktree(agents.shop, "feat-y").exists()
+        assert "rename" in agents.record(agents.shop, "feat-y")
+
+        # The branch is still `feat/x`: the old handle names nothing now.
+        result = agents.run("rename feat-x feat-y")
+
+        assert "Finishing the rename of the stack" in result.stdout
+        workdirs = [
+            json.loads(path.read_text())["workdir"]
+            for path in list_agent_state_files(agents.env)
+        ]
+        assert len(workdirs) == 2
+        assert not any("feat-x" in workdir for workdir in workdirs)
+        assert "rename" not in agents.record(agents.shop, "feat-y")
+
+    def test_hooks_run_for_every_member_the_main_worktree_last(self, stack: Stack):
+        log = stack.env.tmp_path / "hooks.log"
+        stack.configure(
+            stack.cms, post_rename=hook(log), stack={"portal": "../../../portal"}
+        )
+        stack.configure(stack.portal, post_rename=hook(log))
+        stack.run("add feat-x -b")
+
+        stack.run("rename feat-x feat-y")
+
+        shop = stack.worktree(stack.shop, "feat-y").resolve()
+        portal = stack.worktree(stack.portal, "feat-y").resolve()
+        assert log.read_text().splitlines() == [
+            f"portal feat-x feat-y {portal} {portal} none",
+            # In the root of the worktree, as the hook of a single rename.
+            f"cms feat-x feat-y {shop} {shop}/packages/cms {portal}",
+        ]
+
+    def test_a_failed_hook_is_run_again_and_the_others_are_not(self, stack: Stack):
+        log = stack.env.tmp_path / "hooks.log"
+        fail = stack.env.tmp_path / "fail"
+        failing = f"test ! -e {shlex.quote(str(fail))}"
+        stack.configure(
+            stack.cms, post_rename=hook(log), stack={"portal": "../../../portal"}
+        )
+        stack.configure(stack.portal, post_rename=hook(log, failing))
+        stack.run("add feat-x -b")
+        fail.touch()
+
+        result = stack.run("rename feat-x feat-y -b --json", expect_fail=True)
+
+        assert result.exit_code == 10
+        cms, portal = json.loads(result.stdout)["members"]
+        assert portal["steps"]["hook"]["status"] == "failed"
+        # The main worktree's hook reads what the members' set up.
+        assert "not run" in cms["steps"]["hook"]["error"]
+        assert [line.split()[0] for line in log.read_text().splitlines()] == ["portal"]
+
+        # Another name or another --branch is another rename.
+        for other in ("feat-x feat-z -b", "feat-x feat-y"):
+            refused = stack.run(f"rename {other}", expect_fail=True)
+            assert refused.exit_code == 1
+            assert "is not finished" in refused.stderr
+            assert "workmux rename feat-x feat-y --branch" in refused.stderr
+
+        fail.unlink()
+        result = stack.run("rename feat-x feat-y -b --json")
+
+        cms, portal = json.loads(result.stdout)["members"]
+        assert portal["steps"]["hook"]["status"] == "done"
+        assert cms["steps"]["hook"]["status"] == "done"
+        assert cms["steps"]["worktree"]["status"] == "already"
+        members = [line.split()[0] for line in log.read_text().splitlines()]
+        assert members == ["portal", "portal", "cms"]
+        self.assert_renamed(stack)
+
+    def test_hooks_that_ran_through_are_not_run_by_the_next_run(self, stack: Stack):
+        log = stack.env.tmp_path / "hooks.log"
+        fail = stack.env.tmp_path / "fail"
+        failing = f"test ! -e {shlex.quote(str(fail))}"
+        stack.configure(
+            stack.cms,
+            post_rename=hook(log, failing),
+            stack={"portal": "../../../portal"},
+        )
+        stack.configure(stack.portal, post_rename=hook(log))
+        stack.run("add feat-x -b")
+        fail.touch()
+
+        stack.run("rename feat-x feat-y", expect_fail=True)
+        fail.unlink()
+        result = stack.run("rename feat-x feat-y --json")
+
+        cms, portal = json.loads(result.stdout)["members"]
+        assert portal["steps"]["hook"]["status"] == "already"
+        members = [line.split()[0] for line in log.read_text().splitlines()]
+        assert members == ["portal", "cms", "cms"]
+
+    def test_an_unfinished_stack_can_be_removed(self, stack: Stack):
+        """The hook keeps failing; the stack is not stuck with it."""
+        stack.configure(stack.portal, post_rename=["false"])
+        stack.run("add feat-x -b")
+        result = stack.run("rename feat-x feat-y", expect_fail=True)
+        assert result.exit_code == 10
+
+        stack.run("rm feat-y")
+
+        stack.assert_nothing_created("feat-x")
+
+    def test_a_member_between_its_names_is_not_passed_over(self, stack: Stack):
+        """The process died after it moved a member's metadata and before it
+        moved the directory: the directory is `feat-x`, the metadata says
+        `feat-y`."""
+        stack.configure(stack.portal, post_rename=["false"])
+        stack.run("add feat-x -b")
+        stack.run("rename feat-x feat-y", expect_fail=True)
+        stack.git(
+            stack.portal,
+            "worktree",
+            "move",
+            str(stack.worktree(stack.portal, "feat-y")),
+            str(stack.worktree(stack.portal, "feat-x")),
+        )
+        stack.configure(stack.portal)
+
+        for command in ("rm feat-y", "merge feat-y"):
+            refused = stack.run(command, expect_fail=True)
+            assert "stopped halfway" in refused.stderr
+            assert "portal: the directory is at the old path" in refused.stderr
+            assert "workmux rename feat-x feat-y" in refused.stderr
+        assert stack.worktree(stack.shop, "feat-y").exists()
+
+        stack.run("rename feat-x feat-y", cwd=stack.portal)
+
+        self.assert_renamed(stack)
+
+    def test_from_a_member_with_a_suffix(self, stack: Stack):
+        stack.configure(
+            stack.cms,
+            stack={
+                "portal": "../../../portal",
+                "ui": {"path": "../ui", "suffix": "-ui"},
+            },
+        )
+        stack.configure(stack.portal, post_rename=["false"])
+        stack.run("add feat-x -b")
+
+        result = stack.run("rename feat-x-ui feat-y -b", expect_fail=True)
+        assert result.exit_code == 10
+        assert "'workmux rename feat-x-ui feat-y --branch' again" in result.stderr
+        stack.configure(stack.portal)
+        stack.run("rename feat-x-ui feat-y -b")
+
+        assert stack.worktree(stack.shop, "feat-y-ui").exists()
+        assert "rename" not in stack.record(stack.shop, "feat-y")
+        for window in ("wm-feat-y", "wm-feat-y-ui", "wm-feat-y-portal"):
+            assert_window_exists(stack.env, window)
+
+    def test_without_the_main_worktree(self, stack: Stack):
+        """The members' windows are named after the main worktree, which is
+        gone: the old names are in the record of the rename."""
+        assert isinstance(stack.env, TmuxEnvironment)
+        stack.configure(stack.portal, post_rename=["false"])
+        stack.run("add feat-x -b")
+        stack.run("rm feat-x --only")
+        forget_tokens(stack)
+
+        result = stack.run(
+            "rename feat-x feat-y",
+            cwd=stack.portal,
+            expect_fail=True,
+            pre_run_env={"TMUX": f"{stack.env.tmp_path}/no-such-socket,1,0"},
+        )
+        assert result.exit_code == 10
+        assert_window_exists(stack.env, "wm-feat-x-portal")
+        stack.configure(stack.portal)
+        stack.run("rename feat-x feat-y", cwd=stack.portal)
+
+        assert_window_exists(stack.env, "wm-feat-y-portal")
+        assert_window_not_exists(stack.env, "wm-feat-x-portal")
+        record = stack.record(stack.portal, "feat-y")
+        assert [member["handle"] for member in record["members"]] == ["feat-y"] * 2
+
+    def test_suffixes_survive_the_main_worktree(self, stack: Stack):
+        """The record keeps the suffix. Taken from the names, it came out as
+        `-v2-ui` once the main worktree was gone and its branch out of date."""
+        stack.configure(
+            stack.cms,
+            stack={
+                "portal": "../../../portal",
+                "ui": {"path": "../ui", "suffix": "-ui"},
+            },
+        )
+        stack.run("add feat-x -b")
+        stack.run("rm feat-x --only")
+
+        stack.run("rename feat-x feat-x-v2 -b", cwd=stack.portal)
+        stack.run("rename feat-x-v2 other -b", cwd=stack.portal)
+
+        assert stack.worktree(stack.portal, "other").exists()
+        assert stack.worktree(stack.shop, "other-ui").exists()
+        assert "other-ui" in stack.branches(stack.shop)
