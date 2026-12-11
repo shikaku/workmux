@@ -37,15 +37,25 @@ In this order:
 5. Agent state files in `$XDG_STATE_HOME/workmux/agents/*.json` (updates `workdir`, `window_name`, `session_name`) and the sandbox container markers of the worktree
 6. The `post_rename` hooks run, in the new directory (see [Lifecycle hooks](/guide/configuration/#lifecycle-hooks))
 
-Everything that can be checked is checked first: the target path, another worktree with the new name, the branch (an existing branch, an invalid name, or a branch in its namespace such as `x/y` for `x`), the tmux targets, a lock on the worktree, submodules. If anything is in the way, nothing changes.
+Everything that can be checked is checked first: the target path, another worktree with the new name, the branch (an existing branch, an invalid name, or a branch in its namespace such as `x/y` for `x`, unless `x/y` is the branch that is renamed), the tmux targets, a lock on the worktree, submodules. If anything is in the way, nothing changes.
 
-A window name is taken only in the session the window is in. Two windows without a token that both have the worktree's name are in the way: workmux cannot tell which one is the worktree's. So is an open window or tab in a backend that cannot rename one (all but tmux and rex): close it first.
+A window name is taken only in the session the window is in. Two windows without a token that both have the worktree's name are in the way: workmux cannot tell which one is the worktree's. So is an open window or tab in a backend that cannot rename one (all but tmux and rex): close it first. Those backends know a window by its name alone: one named after another worktree (`wm-feature-2` of the worktree `feature-2`) is that worktree's.
 
 If the directory cannot be moved, the branch and the metadata are put back.
 
 ## Finishing a rename that stopped halfway
 
 Once the directory has moved, a failure in a later step (the tmux target, agent state, a hook) does not take the rename back. The command exits with code 10, and running the same `workmux rename <old-name> <new-name>` again does what is left: it finds the worktree under its new name, sees in its metadata (`renamed-from`) that it was called `<old-name>`, and finishes the steps that are not done. The hooks run again, so they must be safe to repeat.
+
+The command may be the one that was typed the first time:
+
+- with the worktree's old branch as `<old-name>`;
+- with one argument, from inside the worktree at its new path;
+- `workmux rename <name> <name> --branch`, which renames the branch alone: nothing moves, and the same mark is written for it.
+
+The mark stays when the rename is finished, so the same command once more exits with 0 and runs the hooks again. An `<old-name>` that is the branch of another worktree by then names that worktree and no finished rename.
+
+A rename that was killed between the metadata and the directory has its metadata under `<new-name>` and its directory at the old path. The same command goes on from there.
 
 ## Exit codes
 
