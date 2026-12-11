@@ -1173,6 +1173,10 @@ impl Multiplexer for TmuxBackend {
         self.tmux_cmd(&["kill-window", "-t", &target_arg])
     }
 
+    fn supports_rename(&self) -> bool {
+        true
+    }
+
     fn rename_window(&self, old_full_name: &str, new_full_name: &str) -> Result<()> {
         // `=` prefix forces exact-name match so we don't hit similarly-named windows.
         let target = format!("={}", old_full_name);

@@ -579,3 +579,149 @@ def test_rename_refuses_a_window_name_taken_in_the_same_session_only(
 
     _rename(env, workmux_exe_path, mux_repo_path, "c1 c3")
     assert get_window_name("c3") in env.list_windows_in_session(session)
+
+
+PLAN_KEYS = {"old", "new", "resumed", "mux", "problems"}
+REPORT_KEYS = PLAN_KEYS | {"steps", "tmux_renamed", "agents_migrated"}
+STEP_KEYS = {"branch", "worktree", "mux", "agent_state", "hook"}
+
+
+def test_rename_json_has_the_documented_shape(
+    mux_server: MuxEnvironment, workmux_exe_path: Path, mux_repo_path: Path
+):
+    """What a script reads: the keys of the plan and of the report, which the
+    stack rename's output repeats for the member that was named."""
+    env = _require_tmux(mux_server)
+    write_workmux_config(mux_repo_path)
+    run_workmux_add(env, workmux_exe_path, mux_repo_path, "js")
+
+    plan = json.loads(
+        _rename(
+            env, workmux_exe_path, mux_repo_path, "js jt -b --dry-run --json"
+        ).stdout
+    )
+    report = json.loads(
+        _rename(env, workmux_exe_path, mux_repo_path, "js jt -b --json").stdout
+    )
+
+    assert set(plan) == PLAN_KEYS
+    assert set(report) == REPORT_KEYS
+    for side in (plan["old"], plan["new"], report["old"], report["new"]):
+        assert set(side) == {"handle", "path", "branch"}
+    assert set(report["steps"]) == STEP_KEYS
+    assert report["mux"]["mode"] == "window"
+    [window] = report["mux"]["windows"]
+    assert set(window) == {"id", "session", "name", "new_name"}
+    assert report["steps"]["worktree"] == {"status": "done"}
+    assert report["tmux_renamed"] == 1
+
+
+def _session_of(env: TmuxEnvironment, window: str) -> str:
+    return env.tmux(
+        ["display-message", "-p", "-t", window, "#{session_name}"]
+    ).stdout.strip()
+
+
+def _drop_token(env: TmuxEnvironment, window_id: str) -> None:
+    for option in ("@workmux_token", "@workmux_primary"):
+        env.tmux(["set-option", "-wu", "-t", window_id, option])
+
+
+def test_rename_takes_a_name_as_taken_in_the_windows_own_session(
+    mux_server: MuxEnvironment, workmux_exe_path: Path, mux_repo_path: Path
+):
+    """A worktree with windows in two sessions: a name taken in one of them
+    does not block the window in the other."""
+    env = _require_tmux(mux_server)
+    write_workmux_config(mux_repo_path)
+    run_workmux_add(env, workmux_exe_path, mux_repo_path, "s1")
+    run_workmux_command(env, workmux_exe_path, mux_repo_path, "open s1 --new")
+    env.new_session("elsewhere")
+    [second] = [
+        window_id
+        for window_id, name in _windows(env).items()
+        if name == get_window_name("s1-2")
+    ]
+    env.tmux(["move-window", "-d", "-s", second, "-t", "elsewhere:9"])
+    env.tmux(["new-window", "-d", "-t", "elsewhere:", "-n", get_window_name("s2")])
+
+    _rename(env, workmux_exe_path, mux_repo_path, "s1 s2")
+
+    elsewhere = env.list_windows_in_session("elsewhere")
+    assert get_window_name("s2-2") in elsewhere
+    assert get_window_name("s1-2") not in _windows(env).values()
+
+
+def test_rename_takes_over_a_window_left_without_a_token(
+    mux_server: MuxEnvironment, workmux_exe_path: Path, mux_repo_path: Path
+):
+    """One window of the worktree is marked and one is not, as after a run
+    that marked the first and failed on the second: both are renamed."""
+    env = _require_tmux(mux_server)
+    write_workmux_config(mux_repo_path)
+    run_workmux_add(env, workmux_exe_path, mux_repo_path, "l1")
+    run_workmux_command(env, workmux_exe_path, mux_repo_path, "open l1 --new")
+    [second] = [
+        window_id
+        for window_id, name in _windows(env).items()
+        if name == get_window_name("l1-2")
+    ]
+    _drop_token(env, second)
+
+    _rename(env, workmux_exe_path, mux_repo_path, "l1 l2")
+
+    names = set(_windows(env).values())
+    assert {get_window_name("l2"), get_window_name("l2-2")} <= names
+    assert get_window_name("l1-2") not in names
+
+
+def test_rename_refuses_two_unmarked_windows_of_one_name(
+    mux_server: MuxEnvironment, workmux_exe_path: Path, mux_repo_path: Path
+):
+    """Two windows without a token go by the worktree's name: which one is
+    its own cannot be told, and saying nothing renamed neither."""
+    env = _require_tmux(mux_server)
+    write_workmux_config(mux_repo_path)
+    run_workmux_add(env, workmux_exe_path, mux_repo_path, "a1")
+    path = get_worktree_path(mux_repo_path, "a1")
+    for window_id in _windows(env):
+        _drop_token(env, window_id)
+    _git(mux_repo_path, "config", "--unset", "workmux.worktree.a1.window-token")
+    env.new_session("elsewhere")
+    env.tmux(
+        [
+            "new-window",
+            "-d",
+            "-t",
+            "elsewhere:",
+            "-n",
+            get_window_name("a1"),
+            "-c",
+            str(path),
+        ]
+    )
+
+    result = _rename(env, workmux_exe_path, mux_repo_path, "a1 a2", expect_fail=True)
+
+    assert result.exit_code == 1
+    assert f"several tmux windows are called '{get_window_name('a1')}'" in result.stderr
+    assert path.exists()
+
+
+def test_rename_json_tells_why_it_was_refused(
+    mux_server: MuxEnvironment, workmux_exe_path: Path, mux_repo_path: Path
+):
+    """Without --dry-run too: a script reads the problems from stdout."""
+    env = mux_server
+    write_workmux_config(mux_repo_path)
+    run_workmux_add(env, workmux_exe_path, mux_repo_path, "ja")
+    run_workmux_add(env, workmux_exe_path, mux_repo_path, "jb")
+
+    result = _rename(
+        env, workmux_exe_path, mux_repo_path, "ja jb --json", expect_fail=True
+    )
+
+    assert result.exit_code == 1
+    plan = json.loads(result.stdout)
+    assert set(plan) == PLAN_KEYS
+    assert any("already exists" in problem for problem in plan["problems"])

@@ -187,11 +187,6 @@ pub fn migrate_worktree_meta_in(
 }
 
 /// Whether git config holds any `workmux.worktree.<handle>.*` entry.
-pub fn worktree_meta_present(handle: &str) -> bool {
-    worktree_meta_present_in(handle, None)
-}
-
-/// `worktree_meta_present` in the repository at `workdir`.
 pub fn worktree_meta_present_in(handle: &str, workdir: Option<&Path>) -> bool {
     worktree_meta_entries(handle, workdir).is_ok_and(|entries| !entries.is_empty())
 }
@@ -205,15 +200,10 @@ pub fn unset_worktree_meta_in(handle: &str, key: &str, workdir: Option<&Path>) -
         .map(|_| ())
 }
 
-/// Why `git worktree move` would refuse to move the worktree at `path`, if it
-/// would: a lock, or submodules.
-pub fn worktree_move_blocker(path: &Path) -> Result<Option<String>> {
-    worktree_move_blocker_in(path, None)
-}
-
-/// `worktree_move_blocker` in the repository at `workdir`. git may spell the
-/// path differently (a symlink on the way), so paths are compared resolved;
-/// a worktree git does not list is an error, not "no lock".
+/// Why `git worktree move` would refuse to move the worktree at `path` of
+/// the repository at `workdir`, if it would: a lock, or submodules. git may
+/// spell the path differently (a symlink on the way), so paths are compared
+/// resolved; a worktree git does not list is an error, not "no lock".
 pub fn worktree_move_blocker_in(path: &Path, workdir: Option<&Path>) -> Result<Option<String>> {
     let output = git_in(workdir)
         .args(&["worktree", "list", "--porcelain"])
