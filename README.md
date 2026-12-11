@@ -1515,6 +1515,9 @@ are made. If a step after the move fails (the tmux target, agent state, a
 `post_rename` hook), the command exits with code 10; running the same
 `workmux rename` again finishes the job.
 
+In a stack every member is renamed, each with its own `post_rename` hooks, and
+`--dry-run` and `--json` show all of them.
+
 ---
 
 ### `workmux list` (alias: `ls`)
