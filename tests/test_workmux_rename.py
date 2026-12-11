@@ -1,5 +1,6 @@
 import json
 import shlex
+import shutil
 import subprocess
 from pathlib import Path
 
@@ -808,3 +809,210 @@ def test_rename_by_name_refuses_an_open_tab_it_cannot_rename(
     assert names == ["wm-ot", "wm-ot-2"]
     assert any("cannot rename it: close it first" in p for p in plan["problems"])
     assert get_worktree_path(mux_repo_path, "ot").exists()
+
+
+def _failing_hook(env: MuxEnvironment, repo: Path) -> tuple[Path, Path]:
+    """A `post_rename` hook that writes the names it was given to the first
+    path and fails while the second exists."""
+    log = env.tmp_path / "hook.log"
+    fail = env.tmp_path / "hook-fail"
+    write_workmux_config(
+        repo,
+        post_rename=[
+            (
+                'echo "$WM_OLD_HANDLE $WM_HANDLE $WM_OLD_BRANCH $WM_BRANCH" '
+                f">> {shlex.quote(str(log))}"
+            ),
+            f"test ! -e {shlex.quote(str(fail))}",
+        ],
+    )
+    fail.touch()
+    return log, fail
+
+
+def test_rename_to_a_name_that_only_its_own_branch_is_under(
+    mux_server: MuxEnvironment, workmux_exe_path: Path, mux_repo_path: Path
+):
+    """`x/y` keeps a branch `x` from being created, unless `x/y` is the
+    branch that is renamed: git moves it out of the way itself."""
+    env = mux_server
+    write_workmux_config(mux_repo_path)
+    run_workmux_add(env, workmux_exe_path, mux_repo_path, "x/y")
+    _git(mux_repo_path, "branch", "x/z")
+
+    result = _rename(
+        env, workmux_exe_path, mux_repo_path, "x-y x --branch", expect_fail=True
+    )
+    assert "'x/z' exists" in result.stderr
+    assert "'x/y' exists" not in result.stderr
+
+    _git(mux_repo_path, "branch", "-D", "x/z")
+    _rename(env, workmux_exe_path, mux_repo_path, "x-y x --branch")
+
+    assert _git(mux_repo_path, "branch", "--list", "x")
+    assert not _git(mux_repo_path, "branch", "--list", "x/y")
+    assert get_worktree_path(mux_repo_path, "x").exists()
+
+
+@pytest.mark.parametrize("flags", ["", " --branch"])
+def test_rename_named_by_the_branch_is_finished_by_the_same_command(
+    mux_server: MuxEnvironment, workmux_exe_path: Path, mux_repo_path: Path, flags: str
+):
+    """The worktree `nb` is named by its branch `feat/a`. Once it has moved,
+    the branch names the worktree under its new handle, or nothing."""
+    env = mux_server
+    log, fail = _failing_hook(env, mux_repo_path)
+    run_workmux_command(env, workmux_exe_path, mux_repo_path, "add feat/a --name nb")
+
+    result = _rename(
+        env, workmux_exe_path, mux_repo_path, f"feat/a nc{flags}", expect_fail=True
+    )
+    assert result.exit_code == 10
+
+    fail.unlink()
+    result = _rename(env, workmux_exe_path, mux_repo_path, f"feat/a nc{flags} --json")
+
+    report = json.loads(result.stdout)
+    assert report["resumed"] is True
+    assert report["old"]["handle"] == "nb"
+    assert report["steps"]["worktree"]["status"] == "already"
+    assert report["steps"]["hook"]["status"] == "done"
+    names = "nb nc feat/a nc" if flags else "nb nc feat/a feat/a"
+    assert log.read_text().splitlines() == [names, names]
+
+
+def test_rename_of_the_branch_alone_is_finished_by_the_same_command(
+    mux_server: MuxEnvironment, workmux_exe_path: Path, mux_repo_path: Path
+):
+    """Nothing moves, so nothing but a mark of its own tells the second run
+    that the branch was renamed a moment ago and the hooks are left."""
+    env = mux_server
+    log, fail = _failing_hook(env, mux_repo_path)
+    run_workmux_command(env, workmux_exe_path, mux_repo_path, "add bo-old --name bo")
+
+    result = _rename(
+        env, workmux_exe_path, mux_repo_path, "bo bo --branch", expect_fail=True
+    )
+    assert result.exit_code == 10
+    assert "'workmux rename bo bo --branch' again" in result.stderr
+    assert _git(mux_repo_path, "branch", "--list", "bo")
+
+    fail.unlink()
+    result = _rename(env, workmux_exe_path, mux_repo_path, "bo bo --branch --json")
+
+    report = json.loads(result.stdout)
+    assert report["resumed"] is True
+    assert report["old"]["branch"] == "bo-old"
+    assert report["steps"]["branch"]["status"] == "already"
+    assert report["steps"]["hook"]["status"] == "done"
+    assert log.read_text().splitlines() == ["bo bo bo-old bo"] * 2
+    # Without --branch there is nothing to rename and nothing to finish.
+    result = _rename(env, workmux_exe_path, mux_repo_path, "bo bo", expect_fail=True)
+    assert "Nothing to rename" in result.stderr
+
+
+def test_rename_from_inside_is_finished_by_the_same_command(
+    mux_server: MuxEnvironment, workmux_exe_path: Path, mux_repo_path: Path
+):
+    """With one argument the old name is that of the current worktree, which
+    has the new name once it has moved."""
+    env = mux_server
+    log, fail = _failing_hook(env, mux_repo_path)
+    run_workmux_add(env, workmux_exe_path, mux_repo_path, "in1")
+    old_path = get_worktree_path(mux_repo_path, "in1")
+    new_path = old_path.parent / "in2"
+
+    result = _rename(
+        env,
+        workmux_exe_path,
+        mux_repo_path,
+        "in2",
+        expect_fail=True,
+        working_dir=old_path,
+    )
+    assert result.exit_code == 10
+
+    fail.unlink()
+    result = _rename(
+        env, workmux_exe_path, mux_repo_path, "in2 --json", working_dir=new_path
+    )
+
+    report = json.loads(result.stdout)
+    assert report["resumed"] is True
+    assert report["old"]["handle"] == "in1"
+    assert report["steps"]["hook"]["status"] == "done"
+    assert log.read_text().splitlines() == ["in1 in2 in1 in1"] * 2
+
+
+def test_rename_does_not_finish_one_for_the_branch_of_another_worktree(
+    mux_server: MuxEnvironment, workmux_exe_path: Path, mux_repo_path: Path
+):
+    """`ob` was renamed to `oc` long ago. Now `ob` is the branch of the
+    worktree `od`, and that is what `rename ob oc` names."""
+    env = mux_server
+    write_workmux_config(mux_repo_path)
+    run_workmux_command(env, workmux_exe_path, mux_repo_path, "add feat/o --name ob")
+    _rename(env, workmux_exe_path, mux_repo_path, "ob oc")
+    run_workmux_command(env, workmux_exe_path, mux_repo_path, "add ob --name od")
+
+    result = _rename(
+        env, workmux_exe_path, mux_repo_path, "ob oc --branch --json", expect_fail=True
+    )
+
+    assert result.exit_code == 1
+    plan = json.loads(result.stdout)
+    assert plan["resumed"] is False
+    assert plan["old"]["handle"] == "od"
+    assert any("already exists" in problem for problem in plan["problems"])
+    assert _git(mux_repo_path, "branch", "--list", "feat/o")
+    assert not _git(mux_repo_path, "branch", "--list", "oc")
+
+
+def test_rename_goes_on_when_it_died_before_the_directory_moved(
+    mux_server: MuxEnvironment, workmux_exe_path: Path, mux_repo_path: Path
+):
+    """Killed between the metadata and the directory, the worktree has its
+    old path and its metadata the new handle. That metadata is its own."""
+    env = _require_tmux(mux_server)
+    write_workmux_config(mux_repo_path)
+    run_workmux_add(env, workmux_exe_path, mux_repo_path, "km")
+    old_path = get_worktree_path(mux_repo_path, "km")
+    token = _git(mux_repo_path, "config", "workmux.worktree.km.window-token")
+    directory = env.tmp_path / "git-dying-at-the-move"
+    directory.mkdir()
+    shim = directory / "git"
+    shim.write_text(
+        f"""#!/bin/sh
+case " $* " in
+  *" worktree move "*) kill -9 $PPID; exit 1 ;;
+esac
+exec {shlex.quote(str(shutil.which("git", path=env.env["PATH"])))} "$@"
+"""
+    )
+    shim.chmod(0o755)
+
+    result = _rename(
+        env,
+        workmux_exe_path,
+        mux_repo_path,
+        "km kn -b",
+        expect_fail=True,
+        pre_run_env={"PATH": f"{directory}:{env.env['PATH']}"},
+    )
+    assert result.exit_code == 137
+    assert old_path.exists()
+    assert _git(mux_repo_path, "config", "workmux.worktree.kn.window-token") == token
+
+    result = _rename(env, workmux_exe_path, mux_repo_path, "km kn -b --json")
+
+    report = json.loads(result.stdout)
+    assert report["resumed"] is False
+    assert report["old"]["branch"] == "km"
+    assert report["steps"]["branch"]["status"] == "already"
+    assert report["steps"]["worktree"]["status"] == "done"
+    assert (old_path.parent / "kn").exists() and not old_path.exists()
+    assert _git(mux_repo_path, "config", "workmux.worktree.kn.window-token") == token
+    assert _git(mux_repo_path, "config", "workmux.worktree.kn.renamed-from-branch") == (
+        "km"
+    )
+    assert get_window_name("kn") in _windows(env).values()
