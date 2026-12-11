@@ -1716,6 +1716,7 @@ def write_workmux_config(
     default_session: Optional[str] = None,
     layouts: Optional[Dict[str, Any]] = None,
     status_icons: Optional[Dict[str, str]] = None,
+    post_rename: Optional[List[str]] = None,
 ):
     """Creates a .workmux.yaml file from structured data and optionally commits it."""
     # Disable nerdfonts by default to ensure consistent "wm-" prefix in tests,
@@ -1731,6 +1732,8 @@ def write_workmux_config(
         config["pre_merge"] = pre_merge
     if pre_remove:
         config["pre_remove"] = pre_remove
+    if post_rename is not None:
+        config["post_rename"] = post_rename
     if files:
         config["files"] = files
     if window_prefix:

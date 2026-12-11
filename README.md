@@ -262,10 +262,10 @@ Project settings override global settings. When you run workmux from a
 subdirectory, it walks upward to find the nearest `.workmux.yaml`, allowing
 nested configs for monorepos. See the
 [Monorepos guide](https://workmux.dev/guide/monorepos#nested-configuration)
-for details. For hook lists (`post_create`, `pre_merge`, `pre_remove`) and file
-operation lists (`files.copy`, `files.symlink`), you can use `"<global>"` to
-include global values alongside project-specific ones. Other settings like
-`panes` are replaced entirely when defined in the project config.
+for details. For hook lists (`post_create`, `pre_merge`, `pre_remove`,
+`post_rename`) and file operation lists (`files.copy`, `files.symlink`), you can
+use `"<global>"` to include global values alongside project-specific ones. Other
+settings like `panes` are replaced entirely when defined in the project config.
 
 ### Global configuration example
 
@@ -498,11 +498,12 @@ the selected config is stored. `WM_CONFIG_DIR` points to the corresponding
 config directory in the new worktree, which may differ from `WM_WORKTREE_PATH`
 when using nested configs.
 
-| Hook          | When it runs                                      | Additional env vars                  |
-| ------------- | ------------------------------------------------- | ------------------------------------ |
-| `post_create` | After worktree creation, before tmux window opens | —                                    |
-| `pre_merge`   | Before merging (aborts on failure)                | `WM_BRANCH_NAME`, `WM_TARGET_BRANCH` |
-| `pre_remove`  | Before worktree removal (aborts on failure)       | —                                    |
+| Hook          | When it runs                                         | Additional env vars                                                                        |
+| ------------- | ---------------------------------------------------- | ------------------------------------------------------------------------------------------ |
+| `post_create` | After worktree creation, before tmux window opens    | —                                                                                          |
+| `pre_merge`   | Before merging (aborts on failure)                   | `WM_BRANCH_NAME`, `WM_TARGET_BRANCH`                                                       |
+| `pre_remove`  | Before worktree removal (aborts on failure)          | —                                                                                          |
+| `post_rename` | At the end of `workmux rename`, in the new directory | `WM_OLD_HANDLE`, `WM_OLD_WORKTREE_PATH`, `WM_BRANCH`, `WM_OLD_BRANCH` (no `WM_CONFIG_DIR`) |
 
 Example:
 
@@ -1476,9 +1477,9 @@ workmux rename feature-old feature-new --branch
 Rename is non-destructive: uncommitted changes and untracked files are
 preserved. The main worktree cannot be renamed. Collisions (existing target
 path, existing tmux target, or existing branch) are rejected before any changes
-are made. If a step after the move fails (the tmux target, agent state), the
-command exits with code 10; running the same `workmux rename` again finishes
-the job.
+are made. If a step after the move fails (the tmux target, agent state, a
+`post_rename` hook), the command exits with code 10; running the same
+`workmux rename` again finishes the job.
 
 ---
 

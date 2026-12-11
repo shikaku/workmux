@@ -2,8 +2,8 @@
 //!
 //! Everything is checked before anything changes. The branch is renamed
 //! before the directory moves, so a failure up to the move takes everything
-//! back. The steps after the move (the tmux target, agent state) work from
-//! what is there to be seen, so running the
+//! back. The steps after the move (the tmux target, agent state, the
+//! `post_rename` hooks) work from what is there to be seen, so running the
 //! same rename again finishes one that stopped halfway. The moved worktree's
 //! metadata says what it was called (`renamed-from`), which is how a later
 //! run tells an unfinished rename from a worktree that only has the new name.
@@ -16,6 +16,7 @@ use regex::Regex;
 use serde::Serialize;
 use tracing::{info, warn};
 
+use crate::cmd::{self, ShellOutput};
 use crate::config::MuxMode;
 use crate::multiplexer::util::prefixed;
 use crate::multiplexer::{OwnedWindowTarget, WindowTarget, adoption_targets};
@@ -123,6 +124,7 @@ pub struct Steps {
     pub worktree: Step,
     pub mux: Step,
     pub agent_state: Step,
+    pub hook: Step,
 }
 
 impl Default for Steps {
@@ -132,6 +134,7 @@ impl Default for Steps {
             worktree: Step::Skipped,
             mux: Step::Skipped,
             agent_state: Step::Skipped,
+            hook: Step::Skipped,
         }
     }
 }
@@ -157,6 +160,7 @@ impl RenameReport {
             ("worktree", &steps.worktree),
             ("mux", &steps.mux),
             ("agent_state", &steps.agent_state),
+            ("hook", &steps.hook),
         ]
         .into_iter()
         .filter_map(|(name, step)| match step {
@@ -492,7 +496,11 @@ fn plan_mux(
 /// Carry out `plan`. An error means nothing was changed; a report with a
 /// failed step means the rename went through partly, and running it again
 /// finishes it.
-pub fn apply(plan: RenamePlan, context: &WorkflowContext) -> Result<RenameReport> {
+pub fn apply(
+    plan: RenamePlan,
+    context: &WorkflowContext,
+    hook_output: ShellOutput,
+) -> Result<RenameReport> {
     if !plan.problems.is_empty() {
         bail!(
             "Cannot rename '{}', nothing was changed:\n  {}",
@@ -581,6 +589,7 @@ pub fn apply(plan: RenamePlan, context: &WorkflowContext) -> Result<RenameReport
     steps.mux = rename_mux(&plan, context, &mut tmux_renamed);
     let mut agents_migrated = 0;
     steps.agent_state = migrate_state(&plan, &mut agents_migrated);
+    steps.hook = run_hooks(&plan, context, hook_output);
 
     Ok(RenameReport {
         plan,
@@ -727,6 +736,51 @@ fn migrate_state(plan: &RenamePlan, migrated: &mut usize) -> Step {
             Step::failed(&error)
         }
     }
+}
+
+/// Run the `post_rename` hooks in the new directory.
+fn run_hooks(plan: &RenamePlan, context: &WorkflowContext, output: ShellOutput) -> Step {
+    let Some(hooks) = context
+        .config
+        .post_rename
+        .as_ref()
+        .filter(|hooks| !hooks.is_empty())
+    else {
+        return Step::Skipped;
+    };
+    let new_path = canon_or_self(&plan.new.path);
+    let new_path = new_path.to_string_lossy();
+    let old_path = plan.inner.old_canonical.to_string_lossy();
+    let project_root = canon_or_self(&context.main_worktree_root);
+    let project_root = project_root.to_string_lossy();
+    let env = [
+        ("WM_HANDLE", plan.new.handle.as_str()),
+        ("WM_OLD_HANDLE", plan.old.handle.as_str()),
+        ("WM_WORKTREE_PATH", new_path.as_ref()),
+        ("WM_OLD_WORKTREE_PATH", old_path.as_ref()),
+        ("WM_BRANCH", plan.new.branch.as_deref().unwrap_or_default()),
+        (
+            "WM_OLD_BRANCH",
+            plan.old.branch.as_deref().unwrap_or_default(),
+        ),
+        ("WM_PROJECT_ROOT", project_root.as_ref()),
+    ];
+    info!(count = hooks.len(), "rename:running post_rename hooks");
+    for command in hooks {
+        if let Err(error) = cmd::shell_command_with_env_mode(
+            context.config.hook_shell.as_deref(),
+            command,
+            &plan.new.path,
+            &env,
+            output,
+        ) {
+            warn!(command, error = %error, "rename:post_rename hook failed");
+            return Step::Failed {
+                error: format!("post_rename: {error:#}"),
+            };
+        }
+    }
+    Step::Done
 }
 
 /// Build a regex that matches `base` or `base-<digits>`.

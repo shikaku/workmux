@@ -1,6 +1,7 @@
 use anyhow::{Context, Result, anyhow, bail};
 
 use crate::agent_error::{AgentError, AgentErrorKind};
+use crate::cmd::ShellOutput;
 use crate::config;
 use crate::git;
 use crate::multiplexer::{create_backend, detect_backend};
@@ -39,7 +40,13 @@ pub fn run(names: Vec<String>, rename_branch: bool, dry_run: bool, json: bool) -
         return Ok(());
     }
 
-    let report = workflow::apply(plan, &context)?;
+    // Hook output must not mix with the JSON on stdout.
+    let hook_output = if json {
+        ShellOutput::RedirectToStderr
+    } else {
+        ShellOutput::Inherit
+    };
+    let report = workflow::apply(plan, &context, hook_output)?;
     if json {
         println!("{}", serde_json::to_string_pretty(&report)?);
     } else {
@@ -178,11 +185,15 @@ fn print_report(report: &RenameReport) {
         };
         println!("✓ Updated {} agent state {}", report.agents_migrated, noun);
     }
+    if steps.hook == Step::Done {
+        println!("✓ Ran post_rename hooks");
+    }
     let steps_done = [
         &steps.branch,
         &steps.worktree,
         &steps.mux,
         &steps.agent_state,
+        &steps.hook,
     ];
     if plan.resumed && !steps_done.contains(&&Step::Done) && report.failures().is_empty() {
         println!("Nothing left to do");

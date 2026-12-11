@@ -944,6 +944,11 @@ pub struct Config {
     #[serde(default)]
     pub pre_remove: Option<Vec<String>>,
 
+    /// Commands to run after `workmux rename` (e.g., to move resources keyed
+    /// by the worktree's path)
+    #[serde(default)]
+    pub post_rename: Option<Vec<String>>,
+
     /// The agent command to use (e.g., "claude", "gemini")
     #[serde(default)]
     pub agent: Option<String>,
@@ -3296,6 +3301,7 @@ impl Config {
         merged.post_create = merge_vec_with_placeholder(self.post_create, project.post_create);
         merged.pre_merge = merge_vec_with_placeholder(self.pre_merge, project.pre_merge);
         merged.pre_remove = merge_vec_with_placeholder(self.pre_remove, project.pre_remove);
+        merged.post_rename = merge_vec_with_placeholder(self.post_rename, project.post_rename);
 
         // File config with placeholder support
         merged.files = FileConfig {
@@ -3870,6 +3876,20 @@ pub const EXAMPLE_PROJECT_CONFIG: &str = r#"# workmux project configuration
 #   - mkdir -p "$WM_PROJECT_ROOT/artifacts/$WM_HANDLE"
 #   - cp -r test-results/ "$WM_PROJECT_ROOT/artifacts/$WM_HANDLE/"
 #   - "<cleanup-node-modules>"
+
+# Commands to run at the end of `workmux rename`, in the worktree's new
+# directory. A failure makes the rename exit with code 10; running the same
+# `workmux rename` again runs these commands again, so they must be safe to
+# repeat.
+# Use "<global>" to inherit from global config.
+# Environment variables available:
+#   - WM_HANDLE / WM_OLD_HANDLE: The new and the old worktree handle
+#   - WM_WORKTREE_PATH / WM_OLD_WORKTREE_PATH: The new and the old path
+#   - WM_BRANCH / WM_OLD_BRANCH: The branch now and before (empty when detached)
+#   - WM_PROJECT_ROOT: Absolute path of the main project directory
+# post_rename:
+#   - "<global>"
+#   - my-port-registry move "$WM_OLD_WORKTREE_PATH" "$WM_WORKTREE_PATH"
 
 #-------------------------------------------------------------------------------
 # Files

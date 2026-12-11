@@ -8,7 +8,7 @@ workmux uses a two-level configuration system:
 - **Global** (`~/.config/workmux/config.yaml`): Personal defaults for all projects. Run `workmux config edit` to open it in your editor.
 - **Project** (`.workmux.yaml`): Project-specific overrides
 
-Project settings override global settings. When you run workmux from a subdirectory, it walks upward to find the nearest `.workmux.yaml`, allowing nested configs for monorepos. See [Monorepos](/guide/monorepos/#nested-configuration) for details. For hook lists (`post_create`, `pre_merge`, `pre_remove`) and file operation lists (`files.copy`, `files.symlink`, `remote_files.copy`, `remote_files.symlink`), you can use `"<global>"` to include global values alongside project-specific ones. Other settings like `panes` are replaced entirely when defined in the project config.
+Project settings override global settings. When you run workmux from a subdirectory, it walks upward to find the nearest `.workmux.yaml`, allowing nested configs for monorepos. See [Monorepos](/guide/monorepos/#nested-configuration) for details. For hook lists (`post_create`, `pre_merge`, `pre_remove`, `post_rename`) and file operation lists (`files.copy`, `files.symlink`, `remote_files.copy`, `remote_files.symlink`), you can use `"<global>"` to include global values alongside project-specific ones. Other settings like `panes` are replaced entirely when defined in the project config.
 
 ## XDG Base Directory support
 
@@ -368,11 +368,12 @@ hook_shell: ["/opt/homebrew/bin/bash", "-c"]
 
 A project can override the complete `hook_shell` argv in `.workmux.yaml`; when omitted, it inherits the global value. The argv must contain a non-empty executable. Workmux reports the configured executable when it cannot be launched. Shell flags such as error handling or login behavior are applied only when included explicitly in `hook_shell` or the hook command. Remote workspaces run hooks with `bash -c` when `hook_shell` names an absolute path, since that path refers to a local program; see [What the server uses from your config](/guide/remote/setup/#what-the-server-uses-from-your-config).
 
-| Hook          | When it runs                                      | Additional env vars                  |
-| ------------- | ------------------------------------------------- | ------------------------------------ |
-| `post_create` | After worktree creation, before tmux window opens | -                                    |
-| `pre_merge`   | Before merging (aborts on failure)                | `WM_BRANCH_NAME`, `WM_TARGET_BRANCH` |
-| `pre_remove`  | Before worktree removal (aborts on failure)       | -                                    |
+| Hook          | When it runs                                                                        | Additional env vars                                                                        |
+| ------------- | ----------------------------------------------------------------------------------- | ------------------------------------------------------------------------------------------ |
+| `post_create` | After worktree creation, before tmux window opens                                   | -                                                                                          |
+| `pre_merge`   | Before merging (aborts on failure)                                                  | `WM_BRANCH_NAME`, `WM_TARGET_BRANCH`                                                       |
+| `pre_remove`  | Before worktree removal (aborts on failure)                                         | -                                                                                          |
+| `post_rename` | At the end of [`workmux rename`](/reference/commands/rename/), in the new directory | `WM_OLD_HANDLE`, `WM_OLD_WORKTREE_PATH`, `WM_BRANCH`, `WM_OLD_BRANCH` (no `WM_CONFIG_DIR`) |
 
 `WM_PROJECT_ROOT` points to the repository's main worktree, regardless of where the selected config is stored. `WM_CONFIG_DIR` points to the corresponding config directory in the new worktree, which may differ from `WM_WORKTREE_PATH` when using nested configs.
 

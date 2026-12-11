@@ -33,6 +33,7 @@ In this order:
 3. The worktree directory (`git worktree move`)
 4. The tmux window or session. Windows are found by the token workmux gives them, in every session, so a window of another worktree with a similar name (`wm-feature-2` of worktree `feature-2`) is left alone. Duplicates of the worktree's own window keep their `-N` suffix. A window or session opened with a name of its own (`--target-name`) keeps it.
 5. Agent state files in `$XDG_STATE_HOME/workmux/agents/*.json` (updates `workdir`, `window_name`, `session_name`) and the sandbox container marker directory, if present
+6. The `post_rename` hooks run, in the new directory (see [Lifecycle hooks](/guide/configuration/#lifecycle-hooks))
 
 Everything that can be checked is checked first: the target path, another worktree with the new name, the branch (an existing branch, an invalid name, or a branch in its namespace such as `x/y` for `x`), the tmux targets, a lock on the worktree, submodules. If anything is in the way, nothing changes.
 
@@ -40,7 +41,7 @@ If the directory cannot be moved, the branch and the metadata are put back.
 
 ## Finishing a rename that stopped halfway
 
-Once the directory has moved, a failure in a later step (the tmux target, agent state) does not take the rename back. The command exits with code 10, and running the same `workmux rename <old-name> <new-name>` again does what is left: it finds the worktree under its new name, sees in its metadata (`renamed-from`) that it was called `<old-name>`, and finishes the steps that are not done.
+Once the directory has moved, a failure in a later step (the tmux target, agent state, a hook) does not take the rename back. The command exits with code 10, and running the same `workmux rename <old-name> <new-name>` again does what is left: it finds the worktree under its new name, sees in its metadata (`renamed-from`) that it was called `<old-name>`, and finishes the steps that are not done. The hooks run again, so they must be safe to repeat.
 
 ## Exit codes
 
@@ -82,7 +83,8 @@ Once the directory has moved, a failure in a later step (the tmux target, agent 
     "branch": { "status": "done" },
     "worktree": { "status": "done" },
     "mux": { "status": "done" },
-    "agent_state": { "status": "failed", "error": "..." }
+    "agent_state": { "status": "skipped" },
+    "hook": { "status": "failed", "error": "post_rename: ..." }
   },
   "tmux_renamed": 1,
   "agents_migrated": 0

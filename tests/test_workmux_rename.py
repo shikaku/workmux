@@ -476,6 +476,52 @@ def test_rename_dry_run_lists_problems_and_fails(
     assert any("already exists" in p for p in json.loads(result.stdout)["problems"])
 
 
+def test_rename_finishes_after_a_failed_hook(
+    mux_server: MuxEnvironment, workmux_exe_path: Path, mux_repo_path: Path
+):
+    """A failed post_rename hook exits 10; the same rename run again runs the
+    hooks again and succeeds."""
+    env = mux_server
+    log = env.tmp_path / "hook.log"
+    fail = env.tmp_path / "hook-fail"
+    write_workmux_config(
+        mux_repo_path,
+        post_rename=[
+            (
+                'echo "$WM_OLD_HANDLE $WM_HANDLE $WM_OLD_BRANCH $WM_BRANCH '
+                f'$WM_OLD_WORKTREE_PATH $WM_WORKTREE_PATH" >> {shlex.quote(str(log))}'
+            ),
+            f"test ! -e {shlex.quote(str(fail))}",
+        ],
+    )
+    run_workmux_add(env, workmux_exe_path, mux_repo_path, "h1")
+    old_path = get_worktree_path(mux_repo_path, "h1").resolve()
+    fail.touch()
+
+    result = _rename(
+        env, workmux_exe_path, mux_repo_path, "h1 h2 -b --json", expect_fail=True
+    )
+
+    assert result.exit_code == 10
+    assert "rename_incomplete" in result.stderr
+    steps = json.loads(result.stdout)["steps"]
+    assert steps["worktree"]["status"] == "done"
+    assert steps["branch"]["status"] == "done"
+    assert steps["hook"]["status"] == "failed"
+
+    fail.unlink()
+    result = _rename(env, workmux_exe_path, mux_repo_path, "h1 h2 -b --json")
+
+    report = json.loads(result.stdout)
+    assert report["resumed"] is True
+    assert report["steps"]["worktree"]["status"] == "already"
+    assert report["steps"]["branch"]["status"] == "already"
+    assert report["steps"]["hook"]["status"] == "done"
+    new_path = old_path.parent / "h2"
+    expected = f"h1 h2 h1 h2 {old_path} {new_path}"
+    assert log.read_text().splitlines() == [expected, expected]
+
+
 def test_rename_finishes_the_window_when_tmux_was_unreachable(
     mux_server: MuxEnvironment, workmux_exe_path: Path, mux_repo_path: Path
 ):
