@@ -85,30 +85,36 @@ pub fn local_branch_exists_in(branch_name: &str, workdir: Option<&Path>) -> Resu
 /// invalid, taken, or collides with a branch in its namespace (`a` blocks
 /// `a/b`, and `a/b` blocks `a`).
 pub fn branch_name_conflict(name: &str) -> Result<Option<String>> {
-    if !Cmd::new("git")
+    branch_name_conflict_in(name, None)
+}
+
+/// `branch_name_conflict` for the repository at `workdir`.
+pub fn branch_name_conflict_in(name: &str, workdir: Option<&Path>) -> Result<Option<String>> {
+    let git = || match workdir {
+        Some(path) => Cmd::new("git").workdir(path),
+        None => Cmd::new("git"),
+    };
+    if !git()
         .args(&["check-ref-format", "--branch", name])
         .run_as_check()?
     {
         return Ok(Some(format!("'{name}' is not a valid branch name")));
     }
-    if local_branch_exists(name)? {
+    if local_branch_exists_in(name, workdir)? {
         return Ok(Some(format!("branch '{name}' already exists")));
     }
     for (index, _) in name.match_indices('/') {
         let parent = &name[..index];
-        if local_branch_exists(parent)? {
+        if local_branch_exists_in(parent, workdir)? {
             return Ok(Some(format!(
                 "branch '{parent}' exists, so '{name}' cannot be created"
             )));
         }
     }
     // A pattern matches the ref itself and the refs under it.
-    let nested = Cmd::new("git")
-        .args(&[
-            "for-each-ref",
-            "--format=%(refname:short)",
-            &format!("refs/heads/{name}"),
-        ])
+    let pattern = format!("refs/heads/{name}");
+    let nested = git()
+        .args(&["for-each-ref", "--format=%(refname:short)", &pattern])
         .run_and_capture_stdout()?;
     if let Some(nested) = nested.lines().find(|line| *line != name) {
         return Ok(Some(format!(
@@ -261,9 +267,17 @@ pub fn list_local_branches_in(workdir: Option<&Path>) -> Result<Vec<String>> {
 /// `branch.<old>.workmux-base`) to `branch.<new>.*`, so we don't need to
 /// touch branch-base metadata manually.
 pub fn rename_branch(old: &str, new: &str) -> Result<()> {
-    Cmd::new("git")
-        .args(&["branch", "-m", old, new])
-        .run()
+    rename_branch_in(old, new, None)
+}
+
+/// `rename_branch` in the repository at `workdir`.
+pub fn rename_branch_in(old: &str, new: &str, workdir: Option<&Path>) -> Result<()> {
+    let cmd = Cmd::new("git").args(&["branch", "-m", old, new]);
+    let cmd = match workdir {
+        Some(path) => cmd.workdir(path),
+        None => cmd,
+    };
+    cmd.run()
         .with_context(|| format!("Failed to rename branch {} -> {}", old, new))?;
     Ok(())
 }

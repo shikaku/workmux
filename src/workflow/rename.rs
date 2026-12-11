@@ -632,11 +632,7 @@ fn move_worktree(plan: &RenamePlan) -> Result<(), (anyhow::Error, bool)> {
 }
 
 fn unset_meta(handle: &str, key: &str) -> Result<()> {
-    let key = format!("workmux.worktree.{handle}.{key}");
-    crate::cmd::Cmd::new("git")
-        .args(&["config", "--local", "--unset-all", &key])
-        .run_as_check()
-        .map(|_| ())
+    git::unset_worktree_meta_in(handle, key, None)
 }
 
 /// Rename the tmux windows or session, and the stored target name.
