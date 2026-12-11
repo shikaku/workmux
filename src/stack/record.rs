@@ -357,6 +357,7 @@ mod tests {
                     old: names("feat-x"),
                     new: names("feat-y"),
                     hooks_done: true,
+                    suffix: None,
                 }],
             }),
         };
