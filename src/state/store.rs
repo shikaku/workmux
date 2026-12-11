@@ -1276,7 +1276,7 @@ impl StateStore {
                 };
                 remap_agent_state(
                     &mut state,
-                    new_root.join(relpath),
+                    rebase(new_root, relpath),
                     old_full_base,
                     new_full_base,
                 );
@@ -1302,7 +1302,7 @@ impl StateStore {
                 };
                 remap_agent_state(
                     &mut entry.state,
-                    new_root.join(relpath),
+                    rebase(new_root, relpath),
                     old_full_base,
                     new_full_base,
                 );
@@ -1313,7 +1313,7 @@ impl StateStore {
                 {
                     let source_canon = canon_or_self(&source.workdir);
                     if let Ok(source_relpath) = source_canon.strip_prefix(old_root_canonical) {
-                        source.workdir = new_root.join(source_relpath);
+                        source.workdir = rebase(new_root, source_relpath);
                     }
                 }
                 entry.revision = entry.revision.saturating_add(1);
@@ -1692,6 +1692,16 @@ fn tmux_auto_renamed_windows(
             _ => None,
         })
         .collect()
+}
+
+/// `relpath` under `new_root`. `Path::join` of an empty path would add a
+/// trailing separator, and the worktree root would be stored as `<root>/`.
+fn rebase(new_root: &Path, relpath: &Path) -> PathBuf {
+    if relpath.as_os_str().is_empty() {
+        new_root.to_path_buf()
+    } else {
+        new_root.join(relpath)
+    }
 }
 
 /// Get the workmux state directory (`$XDG_STATE_HOME/workmux`).
@@ -2326,7 +2336,8 @@ mod tests {
         assert_eq!(migrated, 2);
 
         let root_after = store.get_agent(&root_key).unwrap().unwrap();
-        assert_eq!(root_after.workdir, PathBuf::from("/repo/wt/new"));
+        // As text: `PathBuf` equality ignores a trailing separator.
+        assert_eq!(root_after.workdir.to_str(), Some("/repo/wt/new"));
         assert_eq!(root_after.window_name.as_deref(), Some("wm-new"));
         assert_eq!(root_after.session_name.as_deref(), Some("wm-new"));
 
