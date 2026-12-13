@@ -17,7 +17,7 @@ pub fn run(names: Vec<String>, rename_branch: bool, dry_run: bool, json: bool) -
         [new] => {
             let current = current_worktree()?;
             // Run again in the worktree it moved, it is the rename left there.
-            let old = workflow::renamed_from(&current, new).unwrap_or(current);
+            let old = workflow::renamed_from(&current, new, rename_branch).unwrap_or(current);
             (old, new.clone())
         }
         [old, new] => (old.clone(), new.clone()),

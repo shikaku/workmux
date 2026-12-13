@@ -486,14 +486,28 @@ fn metadata_went_ahead(old: &str, new: &str, workdir: Option<&Path>) -> bool {
         && !git::worktree_meta_present_in(old, workdir)
 }
 
-/// What the worktree `handle` was called before its last rename, when
-/// `new_name` is the name it has now. With one argument the rename names the
-/// worktree it is run in, which has the new name once it has moved.
-pub fn renamed_from(handle: &str, new_name: &str) -> Option<String> {
+/// What the worktree `handle` was called before a rename to `new_name` that
+/// may have stopped halfway. With one argument the rename names the worktree
+/// it is run in, which has the new name once it has moved.
+///
+/// The mark stays when the rename is finished, and `new_name` may be a new
+/// name for the branch of that worktree. So it is no rename to go on with
+/// when the branch is asked for and is not called `new_name` (the branch is
+/// renamed before the directory moves), or when something is at the old
+/// path again.
+pub fn renamed_from(handle: &str, new_name: &str, rename_branch: bool) -> Option<String> {
     let new_handle = naming::derive_target_name(new_name).ok()?;
-    (new_handle == handle)
-        .then(|| git::get_worktree_meta_in(handle, RENAMED_FROM, None))
-        .flatten()
+    if new_handle != handle {
+        return None;
+    }
+    let from = git::get_worktree_meta_in(handle, RENAMED_FROM, None)?;
+    let worktrees = git::list_worktrees().ok()?;
+    let (path, branch) = worktrees
+        .iter()
+        .find(|(path, _)| path.file_name().is_some_and(|name| name == handle))?;
+    let branch_renamed = !rename_branch || branch == new_name;
+    let gone = from == handle || !path.with_file_name(&from).exists();
+    (branch_renamed && gone).then_some(from)
 }
 
 /// Find the tmux target of the worktree and what it is to be called.
