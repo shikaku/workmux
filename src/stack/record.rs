@@ -352,6 +352,7 @@ mod tests {
             rename: Some(PendingRename {
                 new_name: "feat-y".to_string(),
                 rename_branch: true,
+                new_branch: Some("feat/y".to_string()),
                 members: vec![PendingMember {
                     name: "cms".to_string(),
                     old: names("feat-x"),

@@ -440,13 +440,13 @@ def test_rename_dry_run_reports_without_changing(
     run_workmux_add(env, workmux_exe_path, mux_repo_path, "dr")
 
     result = _rename(
-        env, workmux_exe_path, mux_repo_path, "dr 'feat/Dry Run' -b --dry-run --json"
+        env, workmux_exe_path, mux_repo_path, "dr feat/Dry_Run -b --dry-run --json"
     )
 
     plan = json.loads(result.stdout)
     assert plan["old"]["handle"] == "dr"
     assert plan["new"]["handle"] == "feat-dry-run"
-    assert plan["new"]["branch"] == "feat-dry-run"
+    assert plan["new"]["branch"] == "feat/Dry_Run"
     assert plan["new"]["path"].endswith("/feat-dry-run")
     assert plan["resumed"] is False
     assert plan["problems"] == []
@@ -1016,3 +1016,207 @@ exec {shlex.quote(str(shutil.which("git", path=env.env["PATH"])))} "$@"
         "km"
     )
     assert get_window_name("kn") in _windows(env).values()
+
+
+def test_rename_with_branch_names_the_branch_as_typed(
+    mux_server: MuxEnvironment, workmux_exe_path: Path, mux_repo_path: Path
+):
+    """With `--branch` the branch gets the new name as it was typed. The
+    directory and the window get its slug, as `add` names them."""
+    env = mux_server
+    write_workmux_config(mux_repo_path)
+    run_workmux_add(env, workmux_exe_path, mux_repo_path, "ex")
+    run_workmux_add(env, workmux_exe_path, mux_repo_path, "ey")
+
+    _rename(env, workmux_exe_path, mux_repo_path, "ex fix/Test_1 -b")
+
+    path = get_worktree_path(mux_repo_path, "fix-test-1")
+    assert _git(path, "rev-parse", "--abbrev-ref", "HEAD") == "fix/Test_1"
+    assert not _git(mux_repo_path, "branch", "--list", "ex", "fix-test-1")
+    assert not get_worktree_path(mux_repo_path, "ex").exists()
+    assert get_window_name("fix-test-1") in env.list_windows()
+
+    # Without --branch the name is the handle's alone, and need not be one a
+    # branch can have.
+    _rename(env, workmux_exe_path, mux_repo_path, "ey 'fix/Test 2'")
+
+    path = get_worktree_path(mux_repo_path, "fix-test-2")
+    assert _git(path, "rev-parse", "--abbrev-ref", "HEAD") == "ey"
+
+
+@pytest.mark.parametrize("name", ["bad name", "@{-1}", "a..b", "end.lock", "-b"])
+def test_rename_refuses_a_name_no_branch_can_have(
+    mux_server: MuxEnvironment, workmux_exe_path: Path, mux_repo_path: Path, name: str
+):
+    """The name is checked as a branch name before anything changes. `@{-1}`
+    stands for the branch checked out before, which git would take it for."""
+    env = mux_server
+    write_workmux_config(mux_repo_path)
+    run_workmux_add(env, workmux_exe_path, mux_repo_path, "iv")
+    current = _git(mux_repo_path, "rev-parse", "--abbrev-ref", "HEAD")
+    _git(mux_repo_path, "checkout", "-q", "-b", "side")
+    _git(mux_repo_path, "checkout", "-q", current)
+    # After `--`, so that a name with a dash in front is not taken for a flag.
+    names = f"-b --json -- iv {shlex.quote(name)}"
+
+    result = _rename(
+        env, workmux_exe_path, mux_repo_path, f"--dry-run {names}", expect_fail=True
+    )
+
+    assert result.exit_code == 1
+    [problem] = json.loads(result.stdout)["problems"]
+    assert problem == f"'{name}' is not a valid branch name"
+
+    result = _rename(env, workmux_exe_path, mux_repo_path, names, expect_fail=True)
+
+    assert result.exit_code == 1
+    assert "nothing was changed" in result.stderr
+    path = get_worktree_path(mux_repo_path, "iv")
+    assert _git(path, "rev-parse", "--abbrev-ref", "HEAD") == "iv"
+    assert get_window_name("iv") in env.list_windows()
+
+
+def test_rename_refuses_a_branch_name_that_is_taken_or_in_the_way(
+    mux_server: MuxEnvironment, workmux_exe_path: Path, mux_repo_path: Path
+):
+    env = mux_server
+    write_workmux_config(mux_repo_path)
+    run_workmux_add(env, workmux_exe_path, mux_repo_path, "tk")
+    for branch in ("taken/b", "ns", "deep/er/x"):
+        _git(mux_repo_path, "branch", branch)
+
+    for name, reason in (
+        ("taken/b", "branch 'taken/b' already exists"),
+        ("ns/x", "branch 'ns' exists, so 'ns/x' cannot be created"),
+        ("deep/er", "branch 'deep/er/x' exists, so 'deep/er' cannot be created"),
+    ):
+        result = _rename(
+            env,
+            workmux_exe_path,
+            mux_repo_path,
+            f"tk {name} -b --dry-run --json",
+            expect_fail=True,
+        )
+        assert result.exit_code == 1
+        assert json.loads(result.stdout)["problems"] == [reason]
+
+        result = _rename(
+            env, workmux_exe_path, mux_repo_path, f"tk {name} -b", expect_fail=True
+        )
+        assert result.exit_code == 1
+
+    path = get_worktree_path(mux_repo_path, "tk")
+    assert _git(path, "rev-parse", "--abbrev-ref", "HEAD") == "tk"
+
+
+def test_rename_of_the_branch_alone_goes_to_the_name_as_typed(
+    mux_server: MuxEnvironment, workmux_exe_path: Path, mux_repo_path: Path
+):
+    """The worktree `fix-test-1` is on the branch `fix/test_1`. A name with
+    the same slug renames the branch alone, to whatever was typed; the name
+    the branch has renames nothing."""
+    env = mux_server
+    write_workmux_config(mux_repo_path)
+    run_workmux_add(env, workmux_exe_path, mux_repo_path, "fix/test_1")
+    path = get_worktree_path(mux_repo_path, "fix-test-1")
+
+    def branch() -> str:
+        return _git(path, "rev-parse", "--abbrev-ref", "HEAD")
+
+    for old_name in ("fix-test-1", "fix/test_1"):
+        result = _rename(
+            env,
+            workmux_exe_path,
+            mux_repo_path,
+            f"{old_name} fix/test_1 -b",
+            expect_fail=True,
+        )
+        assert result.exit_code == 1
+        assert "Nothing to rename" in result.stderr
+        assert "'fix/test_1' already" in result.stderr
+        assert branch() == "fix/test_1"
+
+    result = _rename(
+        env, workmux_exe_path, mux_repo_path, "fix-test-1 fix/test.1 -b --json"
+    )
+
+    report = json.loads(result.stdout)
+    assert report["old"]["handle"] == report["new"]["handle"] == "fix-test-1"
+    assert report["old"]["branch"] == "fix/test_1"
+    assert report["new"]["branch"] == "fix/test.1"
+    assert report["steps"]["branch"]["status"] == "done"
+    assert report["steps"]["worktree"]["status"] == "skipped"
+    assert branch() == "fix/test.1"
+    assert path.exists()
+
+    # The handle is a name like any other: typed, it is what the branch gets.
+    _rename(env, workmux_exe_path, mux_repo_path, "fix-test-1 fix-test-1 -b")
+
+    assert branch() == "fix-test-1"
+    assert get_window_name("fix-test-1") in env.list_windows()
+
+
+def test_rename_to_a_typed_branch_is_finished_by_the_command_it_names(
+    mux_server: MuxEnvironment, workmux_exe_path: Path, mux_repo_path: Path
+):
+    """The command to run again has the name as it was typed: its slug would
+    name another branch."""
+    env = mux_server
+    log, fail = _failing_hook(env, mux_repo_path)
+    run_workmux_add(env, workmux_exe_path, mux_repo_path, "ty")
+
+    result = _rename(
+        env, workmux_exe_path, mux_repo_path, "ty fix/Typed_1 -b", expect_fail=True
+    )
+
+    assert result.exit_code == 10
+    assert "'workmux rename ty fix/Typed_1 --branch' again" in result.stderr
+
+    fail.unlink()
+    result = _rename(env, workmux_exe_path, mux_repo_path, "ty fix/Typed_1 -b --json")
+
+    report = json.loads(result.stdout)
+    assert report["resumed"] is True
+    assert report["old"]["branch"] == "ty"
+    assert report["new"]["branch"] == "fix/Typed_1"
+    assert report["steps"]["branch"]["status"] == "already"
+    assert report["steps"]["hook"]["status"] == "done"
+    assert log.read_text().splitlines() == ["ty fix-typed-1 ty fix/Typed_1"] * 2
+    path = get_worktree_path(mux_repo_path, "fix-typed-1")
+    assert _git(path, "rev-parse", "--abbrev-ref", "HEAD") == "fix/Typed_1"
+
+
+def test_rename_from_inside_names_the_branch_as_typed(
+    mux_server: MuxEnvironment, workmux_exe_path: Path, mux_repo_path: Path
+):
+    env = mux_server
+    log, fail = _failing_hook(env, mux_repo_path)
+    run_workmux_add(env, workmux_exe_path, mux_repo_path, "ins")
+    old_path = get_worktree_path(mux_repo_path, "ins")
+    new_path = old_path.parent / "fix-inside-1"
+
+    result = _rename(
+        env,
+        workmux_exe_path,
+        mux_repo_path,
+        "fix/Inside_1 -b",
+        expect_fail=True,
+        working_dir=old_path,
+    )
+    assert result.exit_code == 10
+
+    fail.unlink()
+    result = _rename(
+        env,
+        workmux_exe_path,
+        mux_repo_path,
+        "fix/Inside_1 -b --json",
+        working_dir=new_path,
+    )
+
+    report = json.loads(result.stdout)
+    assert report["resumed"] is True
+    assert report["old"]["handle"] == "ins"
+    assert report["steps"]["branch"]["status"] == "already"
+    assert _git(new_path, "rev-parse", "--abbrev-ref", "HEAD") == "fix/Inside_1"
+    assert log.read_text().splitlines() == ["ins fix-inside-1 ins fix/Inside_1"] * 2

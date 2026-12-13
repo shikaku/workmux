@@ -981,6 +981,89 @@ class TestStackRename:
         for window in ("wm-feat-z", "wm-feat-z-ui", "wm-feat-z-portal"):
             assert_window_exists(stack.env, window)
 
+    def test_branch_names_every_branch_as_typed(self, stack: Stack):
+        """With `--branch` the branches get the name as it was typed, each
+        with its member's suffix. The handles get the slug of that."""
+        stack.configure(
+            stack.cms,
+            stack={
+                "portal": "../../../portal",
+                "ui": {"path": "../ui", "suffix": "-ui"},
+            },
+        )
+        stack.run("add feat-x -b")
+
+        result = stack.run("rename feat-x fix/Test_1 -b --dry-run --json")
+
+        plan = json.loads(result.stdout)
+        assert plan["new"]["handle"] == "fix-test-1"
+        assert plan["new"]["branch"] == "fix/Test_1"
+        assert {
+            member["name"]: (member["new"]["handle"], member["new"]["branch"])
+            for member in plan["members"]
+        } == {
+            "cms": ("fix-test-1", "fix/Test_1"),
+            "portal": ("fix-test-1", "fix/Test_1"),
+            "ui": ("fix-test-1-ui", "fix/Test_1-ui"),
+        }
+
+        stack.run("rename feat-x fix/Test_1 -b")
+
+        assert stack.worktree(stack.shop, "fix-test-1").exists()
+        assert stack.worktree(stack.shop, "fix-test-1-ui").exists()
+        assert stack.branches(stack.shop) >= {"fix/Test_1", "fix/Test_1-ui"}
+        assert "fix/Test_1" in stack.branches(stack.portal)
+        for repo in (stack.shop, stack.portal):
+            assert not {"feat-x", "fix-test-1"} & stack.branches(repo)
+        record = stack.record(stack.portal, "fix-test-1")
+        assert record["feature"] == "fix/Test_1"
+        assert {member["name"]: member["branch"] for member in record["members"]} == {
+            "cms": "fix/Test_1",
+            "portal": "fix/Test_1",
+            "ui": "fix/Test_1-ui",
+        }
+        for window in ("wm-fix-test-1", "wm-fix-test-1-ui", "wm-fix-test-1-portal"):
+            assert_window_exists(stack.env, window)
+
+    def test_a_name_no_branch_can_have_is_refused(self, stack: Stack):
+        stack.run("add feat-x -b")
+
+        result = stack.run("rename feat-x 'bad name' -b", expect_fail=True)
+
+        assert result.exit_code == 1
+        assert "nothing was renamed" in result.stderr
+        for member in ("cms", "portal"):
+            assert f"{member}: 'bad name' is not a valid branch name" in result.stderr
+        assert stack.worktree(stack.shop, "feat-x").exists()
+        assert "feat-x" in stack.branches(stack.portal)
+
+        # Without --branch it names the handles alone.
+        stack.run("rename feat-x 'bad name'")
+
+        self.assert_named(stack, "bad-name", "feat-x")
+        assert "feat-x" in stack.branches(stack.portal)
+
+    def test_branches_alone_go_to_the_name_as_typed(self, stack: Stack):
+        """The stack `feat-x` is on the branch `feat/x`: that name renames
+        nothing, another one with the same slug renames the branches."""
+        stack.run("add feat/x -b")
+
+        result = stack.run("rename feat-x feat/x -b", expect_fail=True)
+
+        assert "Nothing to rename" in result.stderr
+        assert "feat/x" in stack.branches(stack.portal)
+
+        stack.run("rename feat-x feat_x -b")
+
+        for repo in (stack.shop, stack.portal):
+            assert stack.worktree(repo, "feat-x").exists()
+            assert "feat_x" in stack.branches(repo)
+            assert "feat/x" not in stack.branches(repo)
+        record = stack.record(stack.shop, "feat-x")
+        assert record["feature"] == "feat_x"
+        assert_window_exists(stack.env, "wm-feat-x")
+        assert_window_exists(stack.env, "wm-feat-x-portal")
+
     def test_failure_takes_back_what_was_renamed(self, stack: Stack):
         stack.run("add feat/x -b")
         before = stack.record(stack.shop, "feat-x")
@@ -2386,6 +2469,70 @@ class TestStackRenameRecovery:
         assert {"feat-y"} == {
             member["branch"] for member in stack.record(stack.shop, "feat-y")["members"]
         }
+
+    def test_the_command_that_finishes_names_the_branch_as_typed(self, stack: Stack):
+        """Another spelling of the name is another branch: the rename is
+        finished by the name it was started with, which the record keeps."""
+        stack.run("add feat-x -b")
+
+        result = stack.run(
+            "rename feat-x feat/Y -b",
+            expect_fail=True,
+            pre_run_env=refusing_moves(
+                stack, "portal__worktrees/feat-x", "shop__worktrees/feat-y"
+            ),
+        )
+
+        assert result.exit_code == 10
+        assert "'workmux rename feat-x feat/Y --branch' again" in result.stderr
+        pending = stack.record(stack.shop, "feat-y")["rename"]
+        assert pending["new_name"] == "feat-y"
+        assert pending["new_branch"] == "feat/Y"
+
+        result = stack.run(
+            "rename feat-x feat-y -b", cwd=stack.portal, expect_fail=True
+        )
+
+        assert "is not finished" in result.stderr
+        assert "'workmux rename feat-x feat/Y --branch'" in result.stderr
+        assert "feat-y" not in stack.branches(stack.shop)
+
+        stack.run("rename feat-x feat/Y -b", cwd=stack.portal)
+
+        self.assert_renamed(stack)
+        record = stack.record(stack.shop, "feat-y")
+        assert record["feature"] == "feat/Y"
+        assert {"feat/Y"} == {member["branch"] for member in record["members"]}
+        for repo in (stack.shop, stack.portal):
+            assert "feat/Y" in stack.branches(repo)
+
+    def test_a_rename_an_older_workmux_left_is_finished(self, stack: Stack):
+        """Its record does not say what the branch is to be called: it called
+        the branch what it called the worktree."""
+        stack.run("add feat-x -b")
+        stack.run(
+            "rename feat-x feat-y -b",
+            expect_fail=True,
+            pre_run_env=refusing_moves(
+                stack, "portal__worktrees/feat-x", "shop__worktrees/feat-y"
+            ),
+        )
+        path = stack.record_path(stack.shop, "feat-y")
+        record = json.loads(path.read_text())
+        del record["rename"]["new_branch"]
+        path.write_text(json.dumps(record))
+
+        result = stack.run(
+            "rename feat-x Feat_Y -b", cwd=stack.portal, expect_fail=True
+        )
+
+        assert "'workmux rename feat-x feat-y --branch'" in result.stderr
+
+        stack.run("rename feat-x feat-y -b", cwd=stack.portal)
+
+        self.assert_renamed(stack)
+        for repo in (stack.shop, stack.portal):
+            assert "feat-y" in stack.branches(repo)
 
     def test_a_branch_that_did_not_come_back_keeps_the_rename_unfinished(
         self, stack: Stack

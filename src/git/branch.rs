@@ -94,10 +94,12 @@ pub fn branch_name_conflict_in(
         Some(path) => Cmd::new("git").workdir(path),
         None => Cmd::new("git"),
     };
-    if !git()
+    // git prints the name it would use: a shorthand such as `@{-1}` passes
+    // the check as the branch it stands for, which is not the name asked for.
+    let checked = git()
         .args(&["check-ref-format", "--branch", name])
-        .run_as_check()?
-    {
+        .run_and_capture_stdout();
+    if checked.ok().as_deref() != Some(name) {
         return Ok(Some(format!("'{name}' is not a valid branch name")));
     }
     if local_branch_exists_in(name, workdir)? {

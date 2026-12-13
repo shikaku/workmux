@@ -203,17 +203,18 @@ impl Member {
         let old_path = canon_or_self(&member.worktree);
         let old_handle = handle_of(&old_path)?;
         let suffix = record.suffix(member).to_string();
-        let new_handle = naming::derive_target_name(&format!("{}{suffix}", request.new_name))?;
+        // The branch gets the name as it was typed, the handle its slug: as
+        // `add` names them.
+        let wanted = format!("{}{suffix}", request.new_name);
+        let new_handle = naming::derive_target_name(&wanted)?;
         let branch = checked_out(&old_path, &context)?;
         let branch_rename = match (&branch, request.rename_branch) {
             (None, true) => bail!("no branch is checked out, so --branch has none to rename"),
-            (Some(branch), true) if *branch != new_handle => {
-                Some((branch.clone(), new_handle.clone()))
-            }
+            (Some(branch), true) if *branch != wanted => Some((branch.clone(), wanted.clone())),
             _ => None,
         };
         let new_branch = if request.rename_branch {
-            Some(new_handle.clone())
+            Some(wanted)
         } else {
             branch.clone()
         };
@@ -421,6 +422,9 @@ struct Rename {
     named: usize,
     new_main: String,
     rename_branch: bool,
+    /// With `rename_branch`, what the main worktree's branch is to be called:
+    /// the new name as it was typed.
+    main_branch: Option<String>,
     /// An earlier run left this rename unfinished.
     resumed: bool,
 }
@@ -433,8 +437,17 @@ impl Rename {
         let mut problems = Vec::new();
         let resumed = record.rename.is_some();
 
+        // The branch a rename that was started is going for is in its record.
+        let main_branch = match &record.rename {
+            Some(pending) => pending.rename_branch.then(|| pending.typed().to_string()),
+            None => request.rename_branch.then(|| request.new_name.to_string()),
+        };
         if let Some(pending) = &record.rename {
-            if pending.new_name != new_main || pending.rename_branch != request.rename_branch {
+            // Another spelling of the name is another branch.
+            let same = pending.new_name == new_main
+                && pending.rename_branch == request.rename_branch
+                && (!pending.rename_branch || pending.typed() == request.new_name);
+            if !same {
                 let hint = record.finish_hint().unwrap_or_default();
                 bail!(
                     "A rename of this stack to '{}' is not finished. Finish it first: run {hint}",
@@ -499,6 +512,7 @@ impl Rename {
             problems,
             new_main,
             rename_branch: request.rename_branch,
+            main_branch,
             resumed,
         })
     }
@@ -521,7 +535,8 @@ impl Rename {
         let branch = if self.rename_branch { " --branch" } else { "" };
         format!(
             "'workmux rename {} {}{branch}'",
-            self.members[self.named].plan.old.handle, self.new_main
+            self.members[self.named].plan.old.handle,
+            self.main_branch.as_deref().unwrap_or(&self.new_main)
         )
     }
 
@@ -559,6 +574,7 @@ impl Rename {
             self.record.rename = Some(PendingRename {
                 new_name: self.new_main.clone(),
                 rename_branch: self.rename_branch,
+                new_branch: self.main_branch.clone(),
                 members: self
                     .members
                     .iter()
@@ -818,9 +834,9 @@ impl Rename {
                 .find(|member| member.is_main())
         {
             main.handle = self.new_main.clone();
-            if self.rename_branch {
-                main.branch = self.new_main.clone();
-                self.record.feature = self.new_main.clone();
+            if let Some(branch) = &self.main_branch {
+                main.branch = branch.clone();
+                self.record.feature = branch.clone();
             }
         }
         if let Err(error) = self.record.store() {

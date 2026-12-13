@@ -578,7 +578,7 @@ enum Commands {
         #[arg(required = true, num_args = 1..=2, value_parser = WorktreeHandleParser::new())]
         names: Vec<String>,
 
-        /// Also rename the underlying git branch to match the new handle
+        /// Also rename the git branch, to NEW_NAME exactly as typed (the handle is its slug)
         #[arg(short = 'b', long)]
         branch: bool,
 

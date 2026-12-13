@@ -89,17 +89,22 @@ pub fn run(names: Vec<String>, rename_branch: bool, dry_run: bool, json: bool) -
     let failures = report.failures();
     if !failures.is_empty() {
         let steps: Vec<&str> = failures.iter().map(|(step, _)| *step).collect();
-        let branch = if rename_branch { " --branch" } else { "" };
+        // With --branch the name is the branch's too, so it is repeated as
+        // it was typed: its slug would rename the branch once more.
+        let (again, branch) = if rename_branch {
+            (new_name.as_str(), " --branch")
+        } else {
+            (report.plan.new.handle.as_str(), "")
+        };
         return Err(AgentError::error(
             AgentErrorKind::RenameIncomplete,
             format!(
                 "'{}' was renamed to '{}' only in part (failed: {}). Run \
-                 'workmux rename {} {}{branch}' again to finish.",
+                 'workmux rename {} {again}{branch}' again to finish.",
                 report.plan.old.handle,
                 report.plan.new.handle,
                 steps.join(", "),
                 report.plan.old.handle,
-                report.plan.new.handle,
             ),
         ));
     }

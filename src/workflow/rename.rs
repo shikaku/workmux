@@ -280,9 +280,11 @@ pub fn plan(
     }
 
     let branch = (current_branch != "(detached)").then_some(current_branch);
+    // With --branch the branch gets the name as it was typed, like the
+    // branch of `add`: only the handle is made safe for a path and for tmux.
     let branch_rename = match &branch {
-        Some(branch) if rename_branch && branch != &new_handle => {
-            Some((branch.clone(), new_handle.clone()))
+        Some(branch) if rename_branch && branch != new_name => {
+            Some((branch.clone(), new_name.to_string()))
         }
         _ => None,
     };
@@ -310,10 +312,13 @@ pub fn plan(
     };
     let moves = !resumed && old_handle != new_handle;
     if !resumed && !moves && branch_rename.is_none() && !detached_branch {
-        bail!(
-            "Nothing to rename: new name '{}' matches current handle",
-            new_handle
-        );
+        match &branch {
+            Some(branch) if rename_branch => bail!(
+                "Nothing to rename: the worktree is called '{new_handle}' and its branch \
+                 '{branch}' already"
+            ),
+            _ => bail!("Nothing to rename: new name '{new_handle}' matches current handle"),
+        }
     }
     // An earlier run stopped between the metadata and the directory.
     let meta_ahead = moves && metadata_went_ahead(&old_handle, &new_handle, None);
@@ -329,7 +334,7 @@ pub fn plan(
                 .or_else(|| branch.clone())
         });
     let new_branch = if rename_branch && branch.is_some() {
-        Some(new_handle.clone())
+        Some(new_name.to_string())
     } else {
         branch.clone()
     };
