@@ -1484,12 +1484,14 @@ workmux metadata. Optionally also renames the underlying git branch.
 
 - `[old-name]`: Optional current worktree name. Defaults to the current worktree
   when run from inside one.
-- `<new-name>`: The new handle (directory name and tmux window/session base name).
+- `<new-name>`: The new name. Its slug is the new handle (directory name and
+  tmux window/session base name).
 
 #### Options
 
-- `--branch`, `-b`: Also rename the underlying git branch to match `<new-name>`.
-  Fails if the worktree is on a detached HEAD.
+- `--branch`, `-b`: Also rename the git branch, to `<new-name>` exactly as typed
+  (`fix/test_1`, with the directory and the window called `fix-test-1`). Fails
+  if the worktree is on a detached HEAD.
 - `--dry-run`: Show what would be renamed and what is in the way, without
   changing anything.
 - `--json`: Print the names, the tmux targets and the outcome of each step as
@@ -1504,7 +1506,7 @@ workmux rename feature-new
 # Rename a specific worktree by name
 workmux rename feature-old feature-new
 
-# Also rename the branch to match
+# Also rename the branch
 workmux rename feature-old feature-new --branch
 ```
 

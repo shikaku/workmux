@@ -16,13 +16,13 @@ In a [stack](/guide/stacks/#renaming), all worktrees are renamed; there is no wa
 ## Arguments
 
 - `[old-name]`: Optional current worktree name (the directory name, or the branch). Defaults to the worktree the current directory is in.
-- `<new-name>`: The new handle. This becomes the worktree directory name and the tmux window/session base name. It is slugified like `add --name` (`feat/Auth` becomes `feat-auth`); `--dry-run` shows the result.
+- `<new-name>`: The new name. Its slug is the new handle: the worktree directory name and the tmux window/session base name (`feat/Auth` becomes `feat-auth`, as with `add --name`). With `--branch` the branch gets the name as it was typed (`feat/Auth`). `--dry-run` shows both.
 
 ## Options
 
 | Flag             | Description                                                                                                           |
 | ---------------- | --------------------------------------------------------------------------------------------------------------------- |
-| `--branch`, `-b` | Also rename the underlying git branch to match `<new-name>`. Fails if the worktree is on a detached HEAD.             |
+| `--branch`, `-b` | Also rename the git branch, to `<new-name>` exactly as typed. Fails if the worktree is on a detached HEAD.            |
 | `--dry-run`      | Show what would be renamed and what is in the way, without changing anything. Exits with 1 if anything is in the way. |
 | `--json`         | Print the result as JSON (see below). With `--dry-run`, print the plan.                                               |
 
@@ -43,15 +43,28 @@ A window name is taken only in the session the window is in. Two windows without
 
 If the directory cannot be moved, the branch and the metadata are put back.
 
+## The branch
+
+`workmux rename old fix/test_1 --branch` names the branch `fix/test_1` and the directory and the window `fix-test-1`, as `workmux add fix/test_1` does. Without `--branch` the branch keeps its name, and `<new-name>` need not be one a branch can have.
+
+The name must be one git takes for a branch, written out: a shorthand such as `@{-1}` is refused. A name that is not valid, or is taken, or is blocked by a branch in its namespace, is a problem of the plan: nothing changes.
+
+When the slug of `<new-name>` is the handle the worktree has, the branch alone is renamed, to whatever was typed. On the worktree `fix-test-1` with the branch `fix/test_1`:
+
+- `workmux rename fix-test-1 fix/test_2 --branch` is another worktree name too, so everything is renamed;
+- `workmux rename fix-test-1 fix/test.1 --branch` renames the branch to `fix/test.1` and moves nothing;
+- `workmux rename fix-test-1 fix-test-1 --branch` renames the branch to `fix-test-1`: the handle is a name like any other;
+- `workmux rename fix-test-1 fix/test_1 --branch` has nothing to rename and exits with 1.
+
 ## Finishing a rename that stopped halfway
 
-Once the directory has moved, a failure in a later step (the tmux target, agent state, a hook) does not take the rename back. The command exits with code 10, and running the same `workmux rename <old-name> <new-name>` again does what is left: it finds the worktree under its new name, sees in its metadata (`renamed-from`) that it was called `<old-name>`, and finishes the steps that are not done. The hooks run again, so they must be safe to repeat.
+Once the directory has moved, a failure in a later step (the tmux target, agent state, a hook) does not take the rename back. The command exits with code 10 and prints the command to run again. With `--branch`, `<new-name>` must be spelled as it was the first time: another spelling with the same slug finishes the rename too, and renames the branch to that spelling. Running the same `workmux rename <old-name> <new-name>` again does what is left: it finds the worktree under its new name, sees in its metadata (`renamed-from`) that it was called `<old-name>`, and finishes the steps that are not done. The hooks run again, so they must be safe to repeat.
 
 The command may be the one that was typed the first time:
 
 - with the worktree's old branch as `<old-name>`;
 - with one argument, from inside the worktree at its new path;
-- `workmux rename <name> <name> --branch`, which renames the branch alone: nothing moves, and the same mark is written for it.
+- a rename of the branch alone (`workmux rename <name> <new-name> --branch`, where the slug of `<new-name>` is `<name>`): nothing moves, and the same mark is written for it.
 
 The mark stays when the rename is finished, so the same command once more exits with 0 and runs the hooks again. An `<old-name>` that is the branch of another worktree by then names that worktree and no finished rename.
 
@@ -78,7 +91,7 @@ A rename that was killed between the metadata and the directory has its metadata
   "new": {
     "handle": "feature-new",
     "path": "/repo__worktrees/feature-new",
-    "branch": "feature-new"
+    "branch": "feature/new"
   },
   "resumed": false,
   "mux": {
@@ -105,6 +118,7 @@ A rename that was killed between the metadata and the directory has its metadata
 }
 ```
 
+- `new.branch`: with `--branch`, `<new-name>` as it was typed; otherwise the branch the worktree is on. `new.handle` is the slug of `<new-name>`. When the two handles are the same and the branches differ, the branch alone is renamed.
 - `resumed`: the directory had moved already; this run finishes an earlier rename.
 - `mux`: `null` when workmux opens no tmux target for the worktree or tmux is not running. In session mode: `{"mode": "session", "name", "new_name", "exists"}`.
 - `problems`: why the rename cannot be done. A refused rename prints the plan with them, with or without `--dry-run`, and exits with 1.
@@ -112,7 +126,7 @@ A rename that was killed between the metadata and the directory has its metadata
 
 ## Stacks
 
-`workmux rename` on a worktree of a [stack](/guide/stacks/#renaming) renames every member. `<new-name>` is what the main worktree is to be called, whichever member `[old-name]` names.
+`workmux rename` on a worktree of a [stack](/guide/stacks/#renaming) renames every member. `<new-name>` is what the main worktree is to be called, whichever member `[old-name]` names. With `--branch` the main worktree's branch gets `<new-name>` as it was typed, and each other member's branch that name with the member's suffix (`fix/test_1-ui`); the handles are the slugs of those.
 
 The order differs: the branches, metadata and directories of all members first, then the windows or sessions, agent state and hooks of all members. If a member cannot be moved, the members moved before it are moved back.
 
@@ -122,7 +136,7 @@ The order differs: the branches, metadata and directories of all members first, 
 | 1    | Nothing was changed: something is in the way, or a move failed and every member is back where it was                            |
 | 10   | `rename_incomplete`: a move could not be taken back, or a step after the moves failed. Run the same command again to finish it. |
 
-A rename that is not finished is kept in the stack's record, with every member's names on both sides. The same command, run again in a repository of the stack, goes on from wherever each member is, and only forward. It is found by what the member was called before (`<old-name>`, or its old branch). Another `<new-name>` or another `--branch` is refused, with the command that finishes the rename. Until it is finished, `rm`, `merge` and `rebase` work on the stack as usual, unless a member stopped between its names (its directory moved and its metadata did not, or the other way round): then they name the command to run first.
+A rename that is not finished is kept in the stack's record, with every member's names on both sides. The same command, run again in a repository of the stack, goes on from wherever each member is, and only forward. It is found by what the member was called before (`<old-name>`, or its old branch). Another `<new-name>` or another `--branch` is refused, with the command that finishes the rename; with `--branch`, so is another spelling of the same `<new-name>`, which would be another branch. Until it is finished, `rm`, `merge` and `rebase` work on the stack as usual, unless a member stopped between its names (its directory moved and its metadata did not, or the other way round): then they name the command to run first.
 
 The `post_rename` hooks run for each member whose directory or branch was renamed, from the config of its own project, in the root of its new worktree, with the variables of the single rename and:
 
@@ -180,11 +194,14 @@ workmux rename feature-new
 # Rename a specific worktree by name
 workmux rename feature-old feature-new
 
-# Also rename the branch to match
+# Also rename the branch
 workmux rename feature-old feature-new --branch
 
+# The branch as typed, the directory and the window by its slug (feature-new)
+workmux rename feature-old feature/new --branch
+
 # See what would happen
-workmux rename feature-old feature-new --branch --dry-run --json
+workmux rename feature-old feature/new --branch --dry-run --json
 ```
 
 ## Notes
