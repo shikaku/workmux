@@ -35,6 +35,10 @@ use super::context::WorkflowContext;
 /// last rename.
 const RENAMED_FROM: &str = "renamed-from";
 const RENAMED_FROM_BRANCH: &str = "renamed-from-branch";
+/// Metadata key that is there while a rename of the worktree is under way:
+/// the command that finishes it. `renamed-from` stays when a rename is
+/// finished, so it cannot tell one that is from one that is not.
+const RENAME_PENDING: &str = "rename-pending";
 
 /// A worktree's names on one side of the rename.
 #[derive(Debug, Clone, Serialize)]
@@ -113,6 +117,9 @@ struct Internal {
     meta_handle: String,
     /// Record in the metadata what the worktree was called.
     marks_origin: bool,
+    /// The command that does this rename, as the metadata keeps it while the
+    /// rename is under way.
+    command: Option<String>,
     /// The canonical path before the move, which agent state is keyed by.
     old_canonical: PathBuf,
     /// The branch to rename, from and to.
@@ -322,6 +329,23 @@ pub fn plan(
     }
     // An earlier run stopped between the metadata and the directory.
     let meta_ahead = moves && metadata_went_ahead(&old_handle, &new_handle, None);
+    // With --branch the name is the branch's too, so it is repeated as it
+    // was typed: its slug would be another branch.
+    let command = format!(
+        "workmux rename {old_handle} {}",
+        if rename_branch {
+            format!("{new_name} --branch")
+        } else {
+            new_handle.clone()
+        }
+    );
+    // Another rename of the worktree is under way, and this one would take
+    // its mark: what is left of it could not be found any more. The same
+    // command starts over what it had only begun.
+    let unfinished = (!resumed && !meta_ahead)
+        .then(|| unfinished(&old_handle, &current_path))
+        .flatten()
+        .filter(|pending| *pending != command);
 
     // A rename that was started knows the branch from before it.
     let branch_before = (resumed || meta_ahead)
@@ -366,6 +390,17 @@ pub fn plan(
         own_stack: None,
     };
     let mut plan = build(subject, context)?;
+    plan.inner.command = Some(command);
+    if let Some(pending) = unfinished {
+        plan.problems.insert(
+            0,
+            format!(
+                "an earlier rename of '{0}' is not finished: run '{pending}' first (or forget \
+                 it with 'git config --local --unset workmux.worktree.{0}.{RENAME_PENDING}')",
+                plan.old.handle
+            ),
+        );
+    }
     if detached_branch {
         plan.problems.insert(
             0,
@@ -491,10 +526,11 @@ fn metadata_went_ahead(old: &str, new: &str, workdir: Option<&Path>) -> bool {
 /// it is run in, which has the new name once it has moved.
 ///
 /// The mark stays when the rename is finished, and `new_name` may be a new
-/// name for the branch of that worktree. So it is no rename to go on with
-/// when the branch is asked for and is not called `new_name` (the branch is
-/// renamed before the directory moves), or when something is at the old
-/// path again.
+/// name for the branch of that worktree. A rename that is under way is gone
+/// on with whatever the branch is to be called. One that is not known to be
+/// is no rename to go on with when the branch is asked for and is not called
+/// `new_name` (the branch is renamed before the directory moves). Neither is,
+/// when something is at the old path again.
 pub fn renamed_from(handle: &str, new_name: &str, rename_branch: bool) -> Option<String> {
     let new_handle = naming::derive_target_name(new_name).ok()?;
     if new_handle != handle {
@@ -505,9 +541,19 @@ pub fn renamed_from(handle: &str, new_name: &str, rename_branch: bool) -> Option
     let (path, branch) = worktrees
         .iter()
         .find(|(path, _)| path.file_name().is_some_and(|name| name == handle))?;
+    let pending = git::get_worktree_meta_in(handle, RENAME_PENDING, None).is_some();
     let branch_renamed = !rename_branch || branch == new_name;
     let gone = from == handle || !path.with_file_name(&from).exists();
-    (branch_renamed && gone).then_some(from)
+    ((pending || branch_renamed) && gone).then_some(from)
+}
+
+/// The command that finishes the rename the worktree `handle` at `path` is
+/// in the middle of, if it is in one that can be finished: not when
+/// something is at its old path again.
+fn unfinished(handle: &str, path: &Path) -> Option<String> {
+    let command = git::get_worktree_meta_in(handle, RENAME_PENDING, None)?;
+    let from = git::get_worktree_meta_in(handle, RENAMED_FROM, None)?;
+    (from == handle || !path.with_file_name(&from).exists()).then_some(command)
 }
 
 /// Find the tmux target of the worktree and what it is to be called.
@@ -884,12 +930,24 @@ pub fn apply(
     steps.agent_state = migrate_state(&plan, &mut agents_migrated);
     steps.hook = run_hooks(&plan, context, hook_output, &[]);
 
-    Ok(RenameReport {
+    let report = RenameReport {
         plan,
         steps,
         tmux_renamed,
         agents_migrated,
-    })
+    };
+    // Nothing is left of it. A run that could not reach tmux is finished
+    // too: the command run again goes by `renamed-from`, as after any
+    // finished rename.
+    if report.plan.inner.marks_origin && report.failures().is_empty() {
+        let workdir = Some(report.plan.inner.repo.as_path());
+        if let Err(error) =
+            git::unset_worktree_meta_in(&report.plan.new.handle, RENAME_PENDING, workdir)
+        {
+            warn!(%error, "rename:could not take the pending mark off");
+        }
+    }
+    Ok(report)
 }
 
 /// Mark the windows of an older workmux as the worktree's, so that they are
@@ -986,6 +1044,9 @@ fn mark_origin(plan: &RenamePlan) -> Result<()> {
     let workdir = Some(plan.inner.repo.as_path());
     let old = &plan.old.handle;
     git::set_worktree_meta_in(old, RENAMED_FROM, old, workdir)?;
+    if let Some(command) = &plan.inner.command {
+        git::set_worktree_meta_in(old, RENAME_PENDING, command, workdir)?;
+    }
     match &plan.old.branch {
         Some(branch) => git::set_worktree_meta_in(old, RENAMED_FROM_BRANCH, branch, workdir),
         None => git::unset_worktree_meta_in(old, RENAMED_FROM_BRANCH, workdir),
@@ -996,6 +1057,7 @@ fn unmark_origin(plan: &RenamePlan) -> Result<()> {
     let workdir = Some(plan.inner.repo.as_path());
     let old = &plan.old.handle;
     git::unset_worktree_meta_in(old, RENAMED_FROM, workdir)?;
+    git::unset_worktree_meta_in(old, RENAME_PENDING, workdir)?;
     git::unset_worktree_meta_in(old, RENAMED_FROM_BRANCH, workdir)
 }
 
