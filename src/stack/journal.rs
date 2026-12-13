@@ -20,6 +20,11 @@ pub struct PendingRename {
     /// What the main worktree is to be called, as workmux normalized it.
     pub new_name: String,
     pub rename_branch: bool,
+    /// With `rename_branch`, what the main worktree's branch is to be called:
+    /// the new name as it was typed. `None` in the record of a workmux that
+    /// called the branch `new_name`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub new_branch: Option<String>,
     pub members: Vec<PendingMember>,
 }
 
@@ -66,6 +71,15 @@ pub enum Place {
 }
 
 impl PendingRename {
+    /// The new name as the command that finishes the rename takes it: with
+    /// `--branch` it names the branch too, which keeps what was typed.
+    pub fn typed(&self) -> &str {
+        match &self.new_branch {
+            Some(branch) if self.rename_branch => branch,
+            _ => &self.new_name,
+        }
+    }
+
     pub fn member(&self, name: &str) -> Option<&PendingMember> {
         self.members.iter().find(|member| member.name == name)
     }
@@ -195,7 +209,7 @@ impl StackRecord {
         Some(format!(
             "'workmux rename {} {}{branch}' in '{}'",
             entry.old.handle,
-            pending.new_name,
+            pending.typed(),
             entry.present()?.worktree.display()
         ))
     }
