@@ -1220,3 +1220,65 @@ def test_rename_from_inside_names_the_branch_as_typed(
     assert report["steps"]["branch"]["status"] == "already"
     assert _git(new_path, "rev-parse", "--abbrev-ref", "HEAD") == "fix/Inside_1"
     assert log.read_text().splitlines() == ["ins fix-inside-1 ins fix/Inside_1"] * 2
+
+
+def test_rename_from_inside_a_renamed_worktree_renames_its_branch(
+    mux_server: MuxEnvironment, workmux_exe_path: Path, mux_repo_path: Path
+):
+    """`ra` became `r-b` long ago, and the mark of that stays. A name with the
+    slug `r-b`, typed inside `r-b`, is a new name for its branch and no rename
+    of `ra` to finish."""
+    env = mux_server
+    log, fail = _failing_hook(env, mux_repo_path)
+    fail.unlink()
+    run_workmux_add(env, workmux_exe_path, mux_repo_path, "ra")
+    _rename(env, workmux_exe_path, mux_repo_path, "ra r-b -b")
+    path = get_worktree_path(mux_repo_path, "r-b")
+
+    result = _rename(
+        env, workmux_exe_path, mux_repo_path, "r/b -b --json", working_dir=path
+    )
+
+    report = json.loads(result.stdout)
+    assert report["resumed"] is False
+    assert report["old"]["handle"] == "r-b"
+    assert report["old"]["branch"] == "r-b"
+    assert report["new"]["branch"] == "r/b"
+    assert log.read_text().splitlines() == ["ra r-b ra r-b", "r-b r-b r-b r/b"]
+
+    # Another worktree is called `ra` by now.
+    run_workmux_add(env, workmux_exe_path, mux_repo_path, "ra")
+    other = get_worktree_path(mux_repo_path, "ra")
+
+    _rename(env, workmux_exe_path, mux_repo_path, "r_b -b", working_dir=path)
+
+    assert _git(path, "rev-parse", "--abbrev-ref", "HEAD") == "r_b"
+    assert _git(other, "rev-parse", "--abbrev-ref", "HEAD") == "ra"
+
+
+@pytest.mark.parametrize("flags", ["", " -b"])
+def test_rename_from_inside_does_not_name_a_worktree_at_the_old_path(
+    mux_server: MuxEnvironment, workmux_exe_path: Path, mux_repo_path: Path, flags: str
+):
+    """`sa` became `sb`, and another worktree is called `sa` by now. The name
+    `sb`, typed inside `sb`, is nothing to rename it to; it does not name the
+    new `sa`."""
+    env = mux_server
+    write_workmux_config(mux_repo_path)
+    run_workmux_add(env, workmux_exe_path, mux_repo_path, "sa")
+    _rename(env, workmux_exe_path, mux_repo_path, "sa sb -b")
+    run_workmux_add(env, workmux_exe_path, mux_repo_path, "sa")
+    path = get_worktree_path(mux_repo_path, "sb")
+
+    result = _rename(
+        env,
+        workmux_exe_path,
+        mux_repo_path,
+        f"sb{flags}",
+        expect_fail=True,
+        working_dir=path,
+    )
+
+    assert "Nothing to rename" in result.stderr
+    assert "Cannot rename 'sa'" not in result.stderr
+    assert get_worktree_path(mux_repo_path, "sa").exists() and path.exists()

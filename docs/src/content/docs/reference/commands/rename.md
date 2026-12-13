@@ -63,7 +63,7 @@ Once the directory has moved, a failure in a later step (the tmux target, agent 
 The command may be the one that was typed the first time:
 
 - with the worktree's old branch as `<old-name>`;
-- with one argument, from inside the worktree at its new path;
+- with one argument, from inside the worktree at its new path. With `--branch` this is the rename left there only while the branch has `<new-name>`: the branch is renamed first, so any other `<new-name>` with the same slug is a new name for the branch of the worktree as it is called now. Nor is it once something is at the old path again;
 - a rename of the branch alone (`workmux rename <name> <new-name> --branch`, where the slug of `<new-name>` is `<name>`): nothing moves, and the same mark is written for it.
 
 The mark stays when the rename is finished, so the same command once more exits with 0 and runs the hooks again. An `<old-name>` that is the branch of another worktree by then names that worktree and no finished rename.
