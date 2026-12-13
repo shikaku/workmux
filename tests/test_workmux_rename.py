@@ -1282,3 +1282,196 @@ def test_rename_from_inside_does_not_name_a_worktree_at_the_old_path(
     assert "Nothing to rename" in result.stderr
     assert "Cannot rename 'sa'" not in result.stderr
     assert get_worktree_path(mux_repo_path, "sa").exists() and path.exists()
+
+
+def _pending(repo: Path, handle: str) -> str:
+    """The command the metadata of `handle` says would finish its rename."""
+    out = subprocess.run(
+        ["git", "config", f"workmux.worktree.{handle}.rename-pending"],
+        cwd=str(repo),
+        capture_output=True,
+        text=True,
+        check=False,
+    )
+    return out.stdout.strip()
+
+
+def test_rename_marks_itself_as_pending_until_it_is_finished(
+    mux_server: MuxEnvironment, workmux_exe_path: Path, mux_repo_path: Path
+):
+    env = mux_server
+    _, fail = _failing_hook(env, mux_repo_path)
+    run_workmux_add(env, workmux_exe_path, mux_repo_path, "pa")
+
+    result = _rename(
+        env, workmux_exe_path, mux_repo_path, "pa p/b -b", expect_fail=True
+    )
+
+    assert result.exit_code == 10
+    assert _pending(mux_repo_path, "p-b") == "workmux rename pa p/b --branch"
+    assert not _pending(mux_repo_path, "pa")
+
+    fail.unlink()
+    _rename(env, workmux_exe_path, mux_repo_path, "pa p/b -b")
+
+    assert not _pending(mux_repo_path, "p-b")
+    assert _git(mux_repo_path, "config", "workmux.worktree.p-b.renamed-from") == "pa"
+
+
+@pytest.mark.parametrize(
+    "first, inside, branch",
+    [("ua u-b", "u-b -b", "u-b"), ("ua u/b -b", "u_b -b", "u_b")],
+)
+def test_rename_from_inside_goes_on_with_the_one_under_way(
+    mux_server: MuxEnvironment,
+    workmux_exe_path: Path,
+    mux_repo_path: Path,
+    first: str,
+    inside: str,
+    branch: str,
+):
+    """`ua` is renamed to `u-b` and the hooks are left. Inside `u-b`, a name
+    with that slug goes on with it, whatever the branch is to be called: taken
+    for a rename of the branch alone, it would leave the first one behind."""
+    env = mux_server
+    log, fail = _failing_hook(env, mux_repo_path)
+    run_workmux_add(env, workmux_exe_path, mux_repo_path, "ua")
+    result = _rename(env, workmux_exe_path, mux_repo_path, first, expect_fail=True)
+    assert result.exit_code == 10
+    path = get_worktree_path(mux_repo_path, "u-b")
+    before = _git(path, "rev-parse", "--abbrev-ref", "HEAD")
+
+    fail.unlink()
+    result = _rename(
+        env, workmux_exe_path, mux_repo_path, f"{inside} --json", working_dir=path
+    )
+
+    report = json.loads(result.stdout)
+    assert report["resumed"] is True
+    assert report["old"]["handle"] == "ua"
+    assert report["steps"]["hook"]["status"] == "done"
+    assert _git(path, "rev-parse", "--abbrev-ref", "HEAD") == branch
+    assert log.read_text().splitlines() == [
+        f"ua u-b ua {before}",
+        f"ua u-b ua {branch}",
+    ]
+    assert not _pending(mux_repo_path, "u-b")
+
+
+def test_rename_refuses_another_rename_of_a_worktree_with_one_under_way(
+    mux_server: MuxEnvironment, workmux_exe_path: Path, mux_repo_path: Path
+):
+    """Another rename would take the mark of the first one, and what is left
+    of it could not be found any more."""
+    env = mux_server
+    log, fail = _failing_hook(env, mux_repo_path)
+    run_workmux_add(env, workmux_exe_path, mux_repo_path, "va")
+    result = _rename(env, workmux_exe_path, mux_repo_path, "va v-b", expect_fail=True)
+    assert result.exit_code == 10
+    fail.unlink()
+    path = get_worktree_path(mux_repo_path, "v-b")
+
+    for another in ("v-b v_b -b", "v-b vc", "v-b vc -b"):
+        result = _rename(
+            env,
+            workmux_exe_path,
+            mux_repo_path,
+            f"{another} --dry-run --json",
+            expect_fail=True,
+        )
+        assert result.exit_code == 1
+        [problem] = json.loads(result.stdout)["problems"]
+        assert "an earlier rename of 'v-b' is not finished" in problem
+        assert "run 'workmux rename va v-b' first" in problem
+
+        result = _rename(
+            env, workmux_exe_path, mux_repo_path, another, expect_fail=True
+        )
+        assert result.exit_code == 1
+        assert "nothing was changed" in result.stderr
+
+    assert path.exists()
+    assert _git(path, "rev-parse", "--abbrev-ref", "HEAD") == "va"
+    assert _git(mux_repo_path, "config", "workmux.worktree.v-b.renamed-from") == "va"
+
+    _rename(env, workmux_exe_path, mux_repo_path, "va v-b")
+    _rename(env, workmux_exe_path, mux_repo_path, "v-b vc -b")
+
+    assert log.read_text().splitlines() == ["va v-b va va"] * 2 + ["v-b vc va vc"]
+
+
+def test_rename_of_the_branch_alone_is_not_replaced_while_it_is_under_way(
+    mux_server: MuxEnvironment, workmux_exe_path: Path, mux_repo_path: Path
+):
+    env = mux_server
+    log, fail = _failing_hook(env, mux_repo_path)
+    run_workmux_command(env, workmux_exe_path, mux_repo_path, "add w-old --name w-b")
+    result = _rename(
+        env, workmux_exe_path, mux_repo_path, "w-b w/b -b", expect_fail=True
+    )
+    assert result.exit_code == 10
+    fail.unlink()
+
+    result = _rename(
+        env, workmux_exe_path, mux_repo_path, "w-b w_b -b", expect_fail=True
+    )
+
+    assert result.exit_code == 1
+    assert "run 'workmux rename w-b w/b --branch' first" in result.stderr
+    assert _git(mux_repo_path, "branch", "--list", "w/b")
+
+    _rename(env, workmux_exe_path, mux_repo_path, "w-b w/b -b")
+    _rename(env, workmux_exe_path, mux_repo_path, "w-b w_b -b")
+
+    assert log.read_text().splitlines() == [
+        "w-b w-b w-old w/b",
+        "w-b w-b w-old w/b",
+        "w-b w-b w/b w_b",
+    ]
+
+
+def test_rename_that_only_began_is_started_over_by_the_same_command(
+    mux_server: MuxEnvironment, workmux_exe_path: Path, mux_repo_path: Path
+):
+    """Killed right after its marks were written, the rename has changed
+    nothing else. Its own command is not what it waits for."""
+    env = mux_server
+    write_workmux_config(mux_repo_path)
+    run_workmux_add(env, workmux_exe_path, mux_repo_path, "xa")
+    _git(mux_repo_path, "config", "workmux.worktree.xa.renamed-from", "xa")
+    _git(
+        mux_repo_path,
+        "config",
+        "workmux.worktree.xa.rename-pending",
+        "workmux rename xa x/b --branch",
+    )
+
+    result = _rename(env, workmux_exe_path, mux_repo_path, "xa xc", expect_fail=True)
+
+    assert "run 'workmux rename xa x/b --branch' first" in result.stderr
+
+    _rename(env, workmux_exe_path, mux_repo_path, "xa x/b -b")
+
+    path = get_worktree_path(mux_repo_path, "x-b")
+    assert _git(path, "rev-parse", "--abbrev-ref", "HEAD") == "x/b"
+    assert not _pending(mux_repo_path, "x-b")
+
+
+def test_rename_under_way_is_let_go_when_its_old_path_is_taken(
+    mux_server: MuxEnvironment, workmux_exe_path: Path, mux_repo_path: Path
+):
+    """Another worktree is called `ya` by now: no command finishes the rename
+    of the first `ya`, so it is not waited for."""
+    env = mux_server
+    _, fail = _failing_hook(env, mux_repo_path)
+    run_workmux_add(env, workmux_exe_path, mux_repo_path, "ya")
+    result = _rename(env, workmux_exe_path, mux_repo_path, "ya yb", expect_fail=True)
+    assert result.exit_code == 10
+    fail.unlink()
+    run_workmux_command(env, workmux_exe_path, mux_repo_path, "add y2 --name ya")
+
+    _rename(env, workmux_exe_path, mux_repo_path, "yb yc")
+
+    assert get_worktree_path(mux_repo_path, "yc").exists()
+    assert get_worktree_path(mux_repo_path, "ya").exists()
+    assert not _pending(mux_repo_path, "yc")

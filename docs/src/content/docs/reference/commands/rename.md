@@ -63,10 +63,16 @@ Once the directory has moved, a failure in a later step (the tmux target, agent 
 The command may be the one that was typed the first time:
 
 - with the worktree's old branch as `<old-name>`;
-- with one argument, from inside the worktree at its new path. With `--branch` this is the rename left there only while the branch has `<new-name>`: the branch is renamed first, so any other `<new-name>` with the same slug is a new name for the branch of the worktree as it is called now. Nor is it once something is at the old path again;
+- with one argument, from inside the worktree at its new path;
 - a rename of the branch alone (`workmux rename <name> <new-name> --branch`, where the slug of `<new-name>` is `<name>`): nothing moves, and the same mark is written for it.
 
-The mark stays when the rename is finished, so the same command once more exits with 0 and runs the hooks again. An `<old-name>` that is the branch of another worktree by then names that worktree and no finished rename.
+While a rename is not finished, the worktree's metadata holds the command that finishes it (`rename-pending`). Until then:
+
+- with one argument inside a worktree that the rename has moved, any `<new-name>` whose slug is the worktree's new name goes on with that rename, whatever the branch is to be called;
+- another rename of the worktree is refused, with the command to run first: it would take the place of the first one, and what is left of that could not be found any more. The same command is not refused, also when it was killed before it changed anything;
+- once something is at the old path again, no command finishes the rename, and it is not waited for.
+
+`rename-pending` is taken off when every step is done. `renamed-from` stays, so the same command once more exits with 0 and runs the hooks again. Inside a worktree whose rename is finished, one argument with `--branch` and another `<new-name>` of the same slug is a new name for its branch, and no rename to finish. An `<old-name>` that is the branch of another worktree by then names that worktree and no finished rename.
 
 A rename that was killed between the metadata and the directory has its metadata under `<new-name>` and its directory at the old path. The same command goes on from there.
 
