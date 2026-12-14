@@ -925,6 +925,11 @@ impl Multiplexer for TmuxBackend {
         std::env::var("TMUX_PANE").ok()
     }
 
+    fn is_workmux_sidebar(&self, pane_id: &str) -> bool {
+        self.tmux_query(&["display-message", "-t", pane_id, "-p", "#{@workmux_role}"])
+            .is_ok_and(|role| is_sidebar_role(&role))
+    }
+
     fn active_pane_id(&self) -> Option<String> {
         self.tmux_query(&["display-message", "-p", "#{pane_id}"])
             .ok()
@@ -1834,6 +1839,11 @@ fn auto_clear_status_hook() -> String {
     "if-shell -F \"#{&&:#{!=:#{@workmux_ack_status},},#{==:#{@workmux_status},#{@workmux_ack_status}}}\" \"set-option -uw @workmux_status\" ; set-option -up @workmux_pane_status ; set-option -up @workmux_ack_status ; run-shell -b 'kill -USR1 $(tmux show-option -gqv @workmux_sidebar_daemon_pid) 2>/dev/null || true'".to_string()
 }
 
+/// The `@workmux_role` the sidebar gives its own pane.
+fn is_sidebar_role(role: &str) -> bool {
+    role.trim() == "sidebar"
+}
+
 /// Format string to inject into tmux window-status-format.
 const WORKMUX_STATUS_FORMAT: &str = "#{?@workmux_status, #{@workmux_status},}";
 
@@ -2347,6 +2357,13 @@ mod tests {
         .unwrap_err();
 
         assert!(error.to_string().contains("malformed pane identifier"));
+    }
+
+    #[test]
+    fn only_the_sidebar_role_marks_a_sidebar() {
+        assert!(is_sidebar_role("sidebar\n"));
+        assert!(!is_sidebar_role("\n"));
+        assert!(!is_sidebar_role("agent\n"));
     }
 
     #[test]

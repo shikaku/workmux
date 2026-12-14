@@ -196,6 +196,11 @@ pub trait Multiplexer: Send + Sync {
     /// Get the current pane ID from environment (TMUX_PANE or WEZTERM_PANE)
     fn current_pane_id(&self) -> Option<String>;
 
+    /// Whether the pane is a workmux sidebar, which is never an agent.
+    fn is_workmux_sidebar(&self, _pane_id: &str) -> bool {
+        false
+    }
+
     /// Query the active pane ID directly from the multiplexer.
     /// More reliable than current_pane_id() in run-shell contexts (keybindings)
     /// where the env var may be stale or missing.
