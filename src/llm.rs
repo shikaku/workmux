@@ -128,6 +128,15 @@ fn run_generator_command(
     }
 }
 
+/// A generator is often the user's own agent CLI, which runs the user's status
+/// hooks. It inherits the pane of whoever ran `workmux add`, so without this
+/// its hooks would register that pane (a sidebar, say) as an agent.
+fn generator_command(program: &str) -> Command {
+    let mut command = Command::new(program);
+    command.env(crate::command::set_window_status::DISABLE_STATUS_ENV, "1");
+    command
+}
+
 fn write_prompt(stdin: Option<ChildStdin>, full_prompt: &str) -> Result<()> {
     let Some(mut stdin) = stdin else {
         return Ok(());
@@ -161,7 +170,7 @@ fn run_custom_command(cmdline: &str, full_prompt: &str) -> Result<String> {
         "running custom generator command"
     );
 
-    let mut child = Command::new(program)
+    let mut child = generator_command(program)
         .args(fixed_args)
         .stdin(Stdio::piped())
         .stdout(Stdio::piped())
@@ -198,7 +207,7 @@ fn run_custom_command(cmdline: &str, full_prompt: &str) -> Result<String> {
 }
 
 fn run_llm_command(model: Option<&str>, full_prompt: &str) -> Result<String> {
-    let mut cmd = Command::new("llm");
+    let mut cmd = generator_command("llm");
     if let Some(m) = model {
         cmd.args(["-m", m]);
     }
@@ -470,6 +479,16 @@ mod tests {
         let prompt = "x".repeat(1024 * 1024);
         let output = run_custom_command("sh -c 'printf \"fix/issue-123\\n\"'", &prompt).unwrap();
         assert_eq!(output, "fix/issue-123\n");
+    }
+
+    #[test]
+    fn generator_runs_with_status_hooks_disabled() {
+        let output = run_custom_command(
+            "sh -c 'printf %s \"$WORKMUX_DISABLE_SET_WINDOW_STATUS\"'",
+            "prompt",
+        )
+        .unwrap();
+        assert_eq!(output, "1");
     }
 
     #[test]

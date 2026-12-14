@@ -156,14 +156,31 @@ pub fn register_agent() -> Result<()> {
     })
 }
 
+/// Set in an agent's environment, its status hooks change nothing: for an
+/// agent nested in another agent's pane, or one workmux runs as a helper.
+pub(crate) const DISABLE_STATUS_ENV: &str = "WORKMUX_DISABLE_SET_WINDOW_STATUS";
+
 fn status_tracking_disabled() -> bool {
-    std::env::var_os("WORKMUX_DISABLE_SET_WINDOW_STATUS").is_some()
+    std::env::var_os(DISABLE_STATUS_ENV).is_some()
 }
 
 fn run_for_status_target(
     hook: Option<&HookInput>,
     update: impl FnOnce(&dyn Multiplexer, &str) -> Result<()>,
 ) -> Result<()> {
+    // A process that inherited a sidebar's pane (a helper started from it,
+    // say) would otherwise show the sidebar as an agent.
+    let update = |mux: &dyn Multiplexer, pane_id: &str| {
+        if mux.is_workmux_sidebar(pane_id) {
+            warn!(
+                pane_id,
+                "ignoring a status update for a workmux sidebar pane"
+            );
+            return Ok(());
+        }
+        update(mux, pane_id)
+    };
+
     match StatusTarget::from_env() {
         Ok(Some(target)) => {
             let mux = create_backend_for_instance(target.backend, &target.instance);

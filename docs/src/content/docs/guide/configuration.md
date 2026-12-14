@@ -457,6 +457,8 @@ The command used for branch name generation is resolved in this order:
 
 To override back to `llm` when an agent is configured, set `auto_name.command: "llm"`.
 
+The command runs with `WORKMUX_DISABLE_SET_WINDOW_STATUS=1`, so the status hooks of an agent CLI used as the generator change no agent's status.
+
 | Option          | Description                                                      | Default                    |
 | --------------- | ---------------------------------------------------------------- | -------------------------- |
 | `command`       | Command for branch name generation (overrides agent profile)     | Agent profile or `llm` CLI |
