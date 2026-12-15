@@ -106,12 +106,8 @@ pub fn run(cmd: SetWindowStatusCommand) -> Result<()> {
 
     let config = Config::load(None)?;
     let hook = read_hook_input();
-    let caller = Caller::detect();
     let cmd = background::effective_status(cmd, hook.as_ref());
-    run_for_status_target(hook.as_ref(), |mux, pane_id| {
-        let Some(owner) = claim_pane(mux, pane_id, hook.as_ref(), &caller) else {
-            return Ok(());
-        };
+    run_for_status_target(hook.as_ref(), |mux, pane_id, owner| {
         apply_status_update(
             &cmd,
             &config,
@@ -138,7 +134,6 @@ pub fn register_agent() -> Result<()> {
     }
 
     let hook = read_hook_input();
-    let caller = Caller::detect();
     // Registration starts a fresh record, so a missing prompt clears it.
     // Config is read only for a prompt, so a broken config never blocks
     // registration.
@@ -148,10 +143,7 @@ pub fn register_agent() -> Result<()> {
         }),
         None => PromptUpdate::Clear,
     };
-    run_for_status_target(hook.as_ref(), |mux, pane_id| {
-        let Some(owner) = claim_pane(mux, pane_id, hook.as_ref(), &caller) else {
-            return Ok(());
-        };
+    run_for_status_target(hook.as_ref(), |mux, pane_id, owner| {
         let _ = mux.clear_status(pane_id);
         crate::state::persist_agent_registration(
             mux,
@@ -255,11 +247,11 @@ fn status_tracking_disabled() -> bool {
 
 fn run_for_status_target(
     hook: Option<&HookInput>,
-    update: impl FnOnce(&dyn Multiplexer, &str) -> Result<()>,
+    update: impl FnOnce(&dyn Multiplexer, &str, Option<AgentOwner>) -> Result<()>,
 ) -> Result<()> {
     // A process that inherited a sidebar's pane (a helper started from it,
     // say) would otherwise show the sidebar as an agent.
-    let update = |mux: &dyn Multiplexer, pane_id: &str| {
+    let update = |mux: &dyn Multiplexer, pane_id: &str, remember_job: bool| {
         if mux.is_workmux_sidebar(pane_id) {
             warn!(
                 pane_id,
@@ -267,14 +259,21 @@ fn run_for_status_target(
             );
             return Ok(());
         }
-        update(mux, pane_id)
+        let Some(owner) = claim_pane(mux, pane_id, hook, &Caller::detect()) else {
+            return Ok(());
+        };
+        update(mux, pane_id, owner)?;
+        if remember_job {
+            background::remember_session(mux, hook);
+        }
+        Ok(())
     };
 
     match StatusTarget::from_env() {
         Ok(Some(target)) => {
             let mux = create_backend_for_instance(target.backend, &target.instance);
             match mux.get_live_pane_info(&target.pane_id) {
-                Ok(Some(_)) => return update(&*mux, &target.pane_id),
+                Ok(Some(_)) => return update(&*mux, &target.pane_id, false),
                 Ok(None) => {
                     warn!(
                         backend = %target.backend,
@@ -310,9 +309,7 @@ fn run_for_status_target(
         if let Some(pane_id) =
             resolve_status_pane_id(&*mux, hook).or_else(|| background::find_pane(&*mux, hook))
         {
-            let updated = update(&*mux, &pane_id);
-            background::remember_session(&*mux, hook);
-            return updated;
+            return update(&*mux, &pane_id, true);
         }
     }
 
@@ -827,6 +824,9 @@ fn register_via_rpc() -> Result<()> {
 
 fn run_via_rpc(cmd: SetWindowStatusCommand) -> Result<()> {
     let hook = read_hook_input();
+    if !guest_claims_pane(hook.as_ref(), false) {
+        return Ok(());
+    }
     let status = match background::effective_status(cmd, hook.as_ref()) {
         SetWindowStatusCommand::Working => "working",
         SetWindowStatusCommand::Waiting => "waiting",
@@ -834,10 +834,6 @@ fn run_via_rpc(cmd: SetWindowStatusCommand) -> Result<()> {
         SetWindowStatusCommand::Clear => "clear",
     };
 
-    let hook = read_hook_input();
-    if !guest_claims_pane(hook.as_ref(), false) {
-        return Ok(());
-    }
     // Delegation markers do not cross the RPC boundary, so the guest filters
     // them. Normalizing also bounds the request size; the host applies the
     // capture setting.

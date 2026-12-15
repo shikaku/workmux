@@ -149,6 +149,18 @@ def test_background_session_is_found_by_its_transcript(hooks: Hooks):
     assert hooks.known_jobs() == {"job1": "new"}
 
 
+def test_ignored_hook_does_not_rebind_a_background_job(hooks: Hooks):
+    pane = hooks.pane()
+    hooks.status("working", session="old", pane=pane)
+    hooks.continued("old", "new")
+    hooks.status("working", session="new", job="job1")
+    assert hooks.known_jobs() == {"job1": "new"}
+
+    hooks.env.tmux(["set-option", "-p", "-t", pane, "@workmux_role", "sidebar"])
+    hooks.run("register-agent", session="ignored", job="job1")
+    assert hooks.known_jobs() == {"job1": "new"}
+
+
 def test_background_session_keeps_its_pane_after_clear(hooks: Hooks):
     pane = hooks.pane()
     hooks.status("working", session="old", pane=pane)
