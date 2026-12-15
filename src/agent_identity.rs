@@ -301,7 +301,10 @@ mod tests {
         assert_eq!(classify("/usr/bin/agy", ""), Some("agy".into()));
         assert_eq!(classify("antigravity", ""), Some("agy".into()));
         assert_eq!(
-            classify("/opt/homebrew/Caskroom/antigravity-cli/1.5.25/antigravity", ""),
+            classify(
+                "/opt/homebrew/Caskroom/antigravity-cli/1.5.25/antigravity",
+                ""
+            ),
             Some("agy".into())
         );
         assert_eq!(classify("/opt/codex-aarch64-a", ""), Some("codex".into()));
