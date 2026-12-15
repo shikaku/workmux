@@ -40,6 +40,12 @@ pub trait ConversationForker: Send + Sync {
     /// (e.g., ["--resume", uuid])
     fn resume_args(&self, session_id: &str, worktree_path: &Path) -> Vec<String>;
 
+    /// Unlike a fork source, an in-place session must belong to the launch
+    /// directory itself, not a descendant, and match the entire ID.
+    fn has_recorded_session(&self, _dir: &Path, _id: &str) -> Result<bool> {
+        Ok(false)
+    }
+
     /// CLI args that resume `session_id` itself in `worktree_path`, without
     /// forking it, or `None` when the agent has no such form.
     fn resume_in_place_args(
@@ -207,6 +213,13 @@ impl ConversationForker for ClaudeForker {
         // The conversation was copied into the target worktree's project
         // directory, so Claude resumes it wherever it is launched.
         vec!["--resume".to_string(), session_id.to_string()]
+    }
+
+    fn has_recorded_session(&self, dir: &Path, id: &str) -> Result<bool> {
+        Ok(self
+            .list_sessions(&self.project_dir_for(dir))?
+            .iter()
+            .any(|s| s.id == id && s.path.is_file()))
     }
 
     fn resume_in_place_args(&self, session_id: &str, _worktree_path: &Path) -> Option<Vec<String>> {
@@ -525,6 +538,22 @@ impl ConversationForker for CodexForker {
         ]
     }
 
+    fn has_recorded_session(&self, dir: &Path, id: &str) -> Result<bool> {
+        Ok(self
+            .list_sessions()?
+            .iter()
+            .filter(|s| s.id == id)
+            .any(|s| {
+                Self::read_session_meta(&s.path).is_some_and(|meta| {
+                    meta.interactive
+                        && meta.id == id
+                        && meta.cwd.as_deref().is_some_and(|cwd| {
+                            cwd == dir || cwd.canonicalize().is_ok_and(|path| path == dir)
+                        })
+                })
+            }))
+    }
+
     fn resume_in_place_args(&self, session_id: &str, worktree_path: &Path) -> Option<Vec<String>> {
         Some(vec![
             "resume".to_string(),
@@ -619,15 +648,16 @@ fn resume_in_place_with(
     // form of a path reached through a symlink.
     let canonical = launch_dir.canonicalize().ok();
     let candidates = std::iter::once(launch_dir).chain(canonical.as_deref());
-    let found = candidates
-        .into_iter()
-        .any(|dir| match forker.find_conversation(dir, session_id) {
-            Ok(session) => session.is_some_and(|s| s.id == session_id && s.path.is_file()),
-            Err(error) => {
-                tracing::warn!(%error, session_id, "failed to look up recorded conversation");
-                false
-            }
-        });
+    let found =
+        candidates
+            .into_iter()
+            .any(|dir| match forker.has_recorded_session(dir, session_id) {
+                Ok(found) => found,
+                Err(error) => {
+                    tracing::warn!(%error, session_id, "failed to look up recorded conversation");
+                    false
+                }
+            });
     found.then_some(args)
 }
 
@@ -1332,6 +1362,8 @@ mod tests {
             ])
         );
         assert_eq!(resume_in_place_with(&forker, id, &other), None);
+        assert!(forker.find_conversation(tmp.path(), id).unwrap().is_some());
+        assert_eq!(resume_in_place_with(&forker, id, tmp.path()), None);
         assert_eq!(
             resume_in_place_with(&forker, "22222222-2222-2222-2222-222222222222", &worktree),
             None
@@ -1449,5 +1481,9 @@ mod tests {
             .expect("expected a prefix match in the subdirectory project");
         assert_eq!(session.id, "def456-sub");
         assert_eq!(session.path, sub_path);
+        assert_eq!(
+            resume_in_place_with(&forker, &session.id, Path::new("/test/project")),
+            None
+        );
     }
 }

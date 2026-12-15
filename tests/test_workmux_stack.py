@@ -1625,6 +1625,29 @@ class TestStackResurrect:
         result = agents.run("resurrect", cwd=cwd)
         assert "othing to restore" in result.stdout
 
+    def test_restores_recorded_conversation_in_another_repository(
+        self, agents: Stack, fake_agent_installer: FakeAgentInstaller
+    ):
+        portal = agents.worktree(agents.portal, "feat-x").resolve()
+        agents.configure(agents.portal, agent="claude", panes=[{"command": "<agent>"}])
+        fake_agent_installer.install("claude", '#!/bin/sh\necho "$*" > args-seen\n')
+        for path in list_agent_state_files(agents.env):
+            state = json.loads(path.read_text())
+            if Path(state["workdir"]).resolve() == portal:
+                state.update(agent_kind="claude", agent_session_id="portal-session")
+                path.write_text(json.dumps(state))
+        encoded = re.sub(r"[^A-Za-z0-9-]", "-", str(portal))
+        project = agents.env.home_path / ".claude" / "projects" / encoded
+        project.mkdir(parents=True, exist_ok=True)
+        (project / "portal-session.jsonl").write_text("{}\n")
+        self.crash(agents)
+
+        agents.run("resurrect", cwd=agents.cms)
+
+        seen = portal / "args-seen"
+        wait_for_file(agents.env, seen, timeout=5)
+        assert poll_until(lambda: "--resume portal-session" in seen.read_text())
+
     def test_member_without_an_agent_comes_along(
         self, stack: Stack, workmux_exe_path: Path
     ):

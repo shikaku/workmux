@@ -364,8 +364,8 @@ class TestForkCodex:
         """Codex sessions recorded elsewhere are not fork candidates."""
         env = mux_server
         codex_home = tmp_path / "codex"
-        other_worktree = tmp_path / "other-project"
-        other_worktree.mkdir()
+        # tmp_path itself is the worktree; its subdirectories are valid sources.
+        other_worktree = mux_repo_path.with_name(mux_repo_path.name + "-other")
         write_workmux_config(mux_repo_path, agent="codex")
 
         create_fake_codex_session(
@@ -470,7 +470,8 @@ class TestForkPi:
         time.sleep(0.1)
         latest = create_fake_pi_session(session_dir, mux_repo_path, "latest-session")
         # Shared stores must not select a newer conversation from another project.
-        create_fake_pi_session(session_dir, tmp_path / "other", "other-session")
+        other = mux_repo_path.with_name(mux_repo_path.name + "-other")
+        create_fake_pi_session(session_dir, other, "other-session")
         selected = older if "=" in fork_flag else latest
         original = selected.read_bytes()
         argv_file = tmp_path / "pi-argv.txt"

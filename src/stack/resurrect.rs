@@ -193,9 +193,9 @@ impl LostMember {
         let mut agent = None;
         if let Some(candidate) = &self.candidate {
             options.mode = candidate.mode;
+            options.resume_mode = candidate.resume_mode();
             agent = candidate.agent.as_deref();
-        }
-        if self.candidate.is_some() || has_conversation(&self.member, &self.context) {
+        } else if has_conversation(&self.member, &self.context) {
             options.resume_mode = ResumeMode::Continue;
         }
         open_member(
